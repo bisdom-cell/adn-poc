@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -57,10 +58,17 @@ def _pick_cells(topo, rng, n_faults):
     return picks
 
 
-def generate_dataset(out_dir: str | Path, n_sites: int = 200, days: int = 7, n_faults: int = 15,
-                     seed: int = 42, warmup_days: int = 2,
-                     start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc), verbose: bool = True) -> dict:
-    out = Path(out_dir)
+@dataclass
+class Scenario:
+    sim: NetworkSimulator
+    labels: list[dict]  # 故障注入后才会填充
+    total_steps: int
+    cm_start: dict
+
+
+def build_scenario(n_sites: int = 200, days: int = 7, n_faults: int = 15, seed: int = 42, warmup_days: int = 2,
+                   start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc)) -> Scenario:
+    """构建仿真场景并排好故障、干扰项的时间表，但不运行。离线数据集和在线环境共用。"""
     rng = np.random.default_rng(seed + 1000)
     topo = build_topology(n_sites, seed=seed)
     sim = NetworkSimulator(topo, seed=seed, start=start)
@@ -108,6 +116,16 @@ def generate_dataset(out_dir: str | Path, n_sites: int = 200, days: int = 7, n_f
         off = int(rng.integers(0, STEP_MIN * 60))
         sim.schedule(step, lambda s, cid=cid, at=at, sev=sev, dur_s=dur_s, off=off:
                      s._transient_alarm(cid, at, sev, s.now + timedelta(seconds=off), dur_s))
+
+    return Scenario(sim, labels, total, cm_start)
+
+
+def generate_dataset(out_dir: str | Path, n_sites: int = 200, days: int = 7, n_faults: int = 15,
+                     seed: int = 42, warmup_days: int = 2,
+                     start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc), verbose: bool = True) -> dict:
+    out = Path(out_dir)
+    sc = build_scenario(n_sites, days, n_faults, seed, warmup_days, start)
+    sim, labels, total, cm_start, topo = sc.sim, sc.labels, sc.total_steps, sc.cm_start, sc.sim.topo
 
     # ---- 运行
     frames = []

@@ -1,0 +1,196 @@
+"""网络环境：Agent 工具层看到的唯一数据与执行接口。
+
+两种模式：
+- 离线（from_dataset）：读取各厂商原始文件并归一化，只读；用于批量评测 RCA。
+- 在线（live）：背后是一个正在运行的仿真器，可以下发参数、推进时间、观察效果；用于 L4 闭环。
+
+两种模式对上层暴露同样的方法，工具和 Agent 不需要关心底层是哪一种。
+"""
+from __future__ import annotations
+
+import copy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .ingest import load_raw
+from .simulator import STEP_MIN, NetworkSimulator
+from .params import validate_param
+from .topology import facing, parse_cell_id
+
+
+class ReadOnlyError(RuntimeError):
+    pass
+
+
+class NetworkEnv:
+    def __init__(self, topology: pd.DataFrame, pm: pd.DataFrame, cm: dict, changes: list[dict],
+                 alarms: list[dict], sim: NetworkSimulator | None = None, labels: list[dict] | None = None):
+        self.topology = topology.set_index("cell_id", drop=False)
+        self._pm_parts = [pm]
+        self._pm_cache: pd.DataFrame | None = None
+        self._cm = cm
+        self._changes = changes
+        self._alarms = alarms
+        self.sim = sim
+        self._labels = labels  # 仅供评测脚本使用，工具层不读取
+        self.tickets: list[dict] = []
+        self._xy = self.topology[["x_km", "y_km"]].to_numpy()
+
+    # ------------------------------------------------------------------ 构造
+    @classmethod
+    def from_dataset(cls, dataset_dir: str | Path) -> "NetworkEnv":
+        nd = load_raw(dataset_dir)
+        cm = copy.deepcopy(nd.cm_snapshot)
+        changes = nd.cm_changes.to_dict("records") if len(nd.cm_changes) else []
+        for r in changes:  # 由起始快照 + 变更日志回放出当前配置
+            for k, v in list(r.items()):
+                if isinstance(v, float) and np.isnan(v):
+                    r[k] = None
+            cfg = cm[r["cell_id"]]
+            if r["param"] == "neighbor_add" and r["new"] not in cfg["neighbors"]:
+                cfg["neighbors"].append(r["new"])
+            elif r["param"] == "neighbor_remove" and r["old"] in cfg["neighbors"]:
+                cfg["neighbors"].remove(r["old"])
+            elif r["param"] not in ("neighbor_add", "neighbor_remove", "cell_reset"):
+                r["new"] = validate_param(parse_cell_id(r["cell_id"])[1], r["param"], r["new"])
+                if r.get("old") is not None:
+                    r["old"] = validate_param(parse_cell_id(r["cell_id"])[1], r["param"], r["old"])
+                cfg["params"][r["param"]] = r["new"]
+        alarms = nd.alarms.to_dict("records") if len(nd.alarms) else []
+        for a in alarms:
+            if isinstance(a.get("cleared_utc"), float):
+                a["cleared_utc"] = None
+        return cls(nd.topology, nd.pm, cm, changes, alarms)
+
+    @classmethod
+    def live(cls, n_sites: int = 200, history_days: int = 4, n_faults: int = 10, seed: int = 42,
+             warmup_days: int = 2, start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc),
+             verbose: bool = False) -> "NetworkEnv":
+        from .generate import build_scenario  # 避免循环导入
+
+        sc = build_scenario(n_sites, history_days, n_faults, seed, warmup_days, start)
+        frames = []
+        for i in range(sc.total_steps):
+            frames.append(sc.sim.step())
+            if verbose and (i + 1) % 96 == 0:
+                print(f"  simulated day {(i + 1) // 96}/{history_days}")
+        topo = pd.DataFrame(sc.sim.topo.to_records())
+        return cls(topo, pd.concat(frames, ignore_index=True), {}, [], [], sim=sc.sim, labels=sc.labels)
+
+    # ------------------------------------------------------------------ 基础属性
+    @property
+    def is_live(self) -> bool:
+        return self.sim is not None
+
+    @property
+    def pm(self) -> pd.DataFrame:
+        if self._pm_cache is None or len(self._pm_parts) > 1:
+            df = pd.concat(self._pm_parts, ignore_index=True)
+            df["time_utc"] = pd.to_datetime(df["time_utc"], utc=True)
+            self._pm_parts = [df]
+            self._pm_cache = df
+        return self._pm_cache
+
+    @property
+    def now(self) -> pd.Timestamp:
+        """数据最新时刻（最后一个统计周期的结束时间）。"""
+        return self.pm["time_utc"].max() + pd.Timedelta(minutes=STEP_MIN)
+
+    def cell_ids(self) -> list[str]:
+        return list(self.topology.index)
+
+    def has_cell(self, cell_id: str) -> bool:
+        return cell_id in self.topology.index
+
+    def config(self, cell_id: str) -> dict:
+        if self.sim:
+            c = self.sim.cell(cell_id)
+            return dict(params=dict(c.params), neighbors=list(c.neighbors))
+        return copy.deepcopy(self._cm[cell_id])
+
+    def changes(self) -> list[dict]:
+        return list(self.sim.cm_log) if self.sim else list(self._changes)
+
+    def alarms(self) -> list[dict]:
+        if self.sim:
+            now = self.now.isoformat()
+            out = []
+            for a in self.sim.alarm_log:
+                a = dict(a)
+                if a["raised_utc"] > now:  # 周期内的瞬时告警可能落在当前时刻之后
+                    continue
+                if a["cleared_utc"] and a["cleared_utc"] > now:
+                    a["cleared_utc"] = None
+                out.append(a)
+            return out
+        return list(self._alarms)
+
+    # ------------------------------------------------------------------ 几何
+    def distance_km(self, a: str, b: str) -> float:
+        ta, tb = self.topology.loc[a], self.topology.loc[b]
+        return float(np.hypot(ta.x_km - tb.x_km, ta.y_km - tb.y_km))
+
+    def nearby_cells(self, cell_id: str, k: int = 8) -> list[dict]:
+        """按距离和天线朝向排序的同制式候选邻区（来自规划库，与 CM 无关）。"""
+        me = self.topology.loc[cell_id]
+        same = self.topology[(self.topology.rat == me.rat) & (self.topology.site_id != me.site_id)]
+        out = []
+        for cid, o in same.iterrows():
+            dx, dy = o.x_km - me.x_km, o.y_km - me.y_km
+            d = float(np.hypot(dx, dy))
+            f = facing(me.azimuth, dx, dy) * facing(o.azimuth, -dx, -dy)
+            out.append(dict(cell_id=cid, distance_km=round(d, 3), facing=round(f, 2), score=d / (0.3 + f)))
+        out.sort(key=lambda r: r["score"])
+        for r in out:
+            r.pop("score")
+        return out[:k]
+
+    def cosite_cells(self, cell_id: str) -> list[str]:
+        me = self.topology.loc[cell_id]
+        t = self.topology
+        return list(t[(t.site_id == me.site_id) & (t.rat == me.rat) & (t.index != cell_id)].index)
+
+    # ------------------------------------------------------------------ 执行面（仅在线模式）
+    def _need_live(self):
+        if not self.sim:
+            raise ReadOnlyError("当前是离线数据集模式，不能下发配置")
+
+    def apply_cm_change(self, cell_id, param, value, operator="adn-agent", reason=""):
+        self._need_live()
+        return self.sim.apply_cm_change(cell_id, param, value, operator, reason)
+
+    def add_neighbor(self, cell_id, target, operator="adn-agent", reason=""):
+        self._need_live()
+        return self.sim.add_neighbor(cell_id, target, operator, reason)
+
+    def remove_neighbor(self, cell_id, target, operator="adn-agent", reason=""):
+        self._need_live()
+        return self.sim.remove_neighbor(cell_id, target, operator, reason)
+
+    def reset_cell(self, cell_id, operator="adn-agent", reason=""):
+        self._need_live()
+        return self.sim.reset_cell(cell_id, operator, reason)
+
+    def rollback(self, change_id, operator="adn-agent"):
+        self._need_live()
+        return self.sim.rollback(change_id, operator)
+
+    def create_ticket(self, cell_id: str, team: str, summary: str, evidence: str = "") -> dict:
+        t = dict(ticket_id=f"TT{len(self.tickets) + 1:05d}", time_utc=self.now.isoformat(), cell_id=cell_id,
+                 team=team, summary=summary, evidence=evidence, status="open")
+        self.tickets.append(t)
+        return t
+
+    def advance(self, steps: int) -> pd.Timestamp:
+        """在线模式：推进仿真时间，产生新的 PM/告警。"""
+        self._need_live()
+        frames = [self.sim.step() for _ in range(steps)]
+        self._pm_parts.append(pd.concat(frames, ignore_index=True))
+        return self.now
+
+    def time_window(self, hours: float, end: pd.Timestamp | None = None) -> tuple[pd.Timestamp, pd.Timestamp]:
+        end = end or self.now
+        return end - timedelta(hours=hours), end

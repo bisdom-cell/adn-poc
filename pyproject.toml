@@ -10,13 +10,19 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.26", "pandas>=2.1"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "mcp>=2"]
+mcp = ["mcp>=2"]
 
 [project.scripts]
 adn-sim = "adn.cli:main"
+adn-mcp = "adn.mcp_server:main"
+adn-llm-check = "adn.llm:smoke_test"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+adn = ["kb/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
