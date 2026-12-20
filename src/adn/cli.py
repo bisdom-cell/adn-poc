@@ -16,9 +16,10 @@ def main(argv=None):
     g.add_argument("--days", type=int, default=7)
     g.add_argument("--faults", type=int, default=15)
     g.add_argument("--seed", type=int, default=42)
+    g.add_argument("--persistent", action="store_true", help="故障持续到数据集结束（评测用，13 类故障都能考到）")
     a = ap.parse_args(argv)
     if a.cmd == "generate":
-        m = generate_dataset(a.out, a.sites, a.days, a.faults, a.seed)
+        m = generate_dataset(a.out, a.sites, a.days, a.faults, a.seed, persistent=a.persistent)
         print(json.dumps(m, ensure_ascii=False, indent=1))
 
 

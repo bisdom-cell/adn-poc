@@ -37,7 +37,9 @@ class NetworkEnv:
         self.sim = sim
         self._labels = labels  # 仅供评测脚本使用，工具层不读取
         self.tickets: list[dict] = []
-        self._xy = self.topology[["x_km", "y_km"]].to_numpy()
+        self.on_ticket = None  # 仿真里“现场处理”的钩子（见 fieldops.py），Agent 不可见
+        self._nearby_cache: dict[str, list[dict]] = {}
+        self._typical_cache: dict = {}
 
     # ------------------------------------------------------------------ 构造
     @classmethod
@@ -68,12 +70,15 @@ class NetworkEnv:
     @classmethod
     def live(cls, n_sites: int = 200, history_days: int = 4, n_faults: int = 10, seed: int = 42,
              warmup_days: int = 2, start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc),
-             verbose: bool = False) -> "NetworkEnv":
+             verbose: bool = False, horizon_days: int | None = None, persistent: bool = False) -> "NetworkEnv":
+        """在线环境。先仿真 history_days 天作为历史；horizon_days 大于 history_days 时，
+        故障排在整个 horizon 内，历史之后的故障会在 advance() 推进时间时陆续发生。"""
         from .generate import build_scenario  # 避免循环导入
 
-        sc = build_scenario(n_sites, history_days, n_faults, seed, warmup_days, start)
+        sc = build_scenario(n_sites, max(horizon_days or 0, history_days), n_faults, seed, warmup_days, start,
+                            persistent)
         frames = []
-        for i in range(sc.total_steps):
+        for i in range(history_days * 24 * 60 // STEP_MIN):
             frames.append(sc.sim.step())
             if verbose and (i + 1) % 96 == 0:
                 print(f"  simulated day {(i + 1) // 96}/{history_days}")
@@ -135,18 +140,52 @@ class NetworkEnv:
 
     def nearby_cells(self, cell_id: str, k: int = 8) -> list[dict]:
         """按距离和天线朝向排序的同制式候选邻区（来自规划库，与 CM 无关）。"""
-        me = self.topology.loc[cell_id]
-        same = self.topology[(self.topology.rat == me.rat) & (self.topology.site_id != me.site_id)]
-        out = []
-        for cid, o in same.iterrows():
-            dx, dy = o.x_km - me.x_km, o.y_km - me.y_km
-            d = float(np.hypot(dx, dy))
-            f = facing(me.azimuth, dx, dy) * facing(o.azimuth, -dx, -dy)
-            out.append(dict(cell_id=cid, distance_km=round(d, 3), facing=round(f, 2), score=d / (0.3 + f)))
-        out.sort(key=lambda r: r["score"])
-        for r in out:
-            r.pop("score")
-        return out[:k]
+        cached = self._nearby_cache.get(cell_id)
+        if cached is None:
+            me = self.topology.loc[cell_id]
+            same = self.topology[(self.topology.rat == me.rat) & (self.topology.site_id != me.site_id)]
+            dx = same.x_km.to_numpy() - me.x_km
+            dy = same.y_km.to_numpy() - me.y_km
+            d = np.hypot(dx, dy)
+            near = np.argsort(d)[:40]  # 只对最近的 40 个算朝向
+            cached = []
+            for i in near:
+                o = same.iloc[i]
+                f = facing(me.azimuth, dx[i], dy[i]) * facing(o.azimuth, -dx[i], -dy[i])
+                cached.append(dict(cell_id=o.cell_id, distance_km=round(float(d[i]), 3), facing=round(f, 2),
+                                   score=float(d[i]) / (0.3 + f)))
+            cached.sort(key=lambda r: r["score"])
+            for r in cached:
+                r.pop("score")
+            self._nearby_cache[cell_id] = cached
+        return [dict(r) for r in cached[:k]]
+
+    def site_cells(self, site_id: str, rat: str | None = None) -> list[str]:
+        t = self.topology
+        sel = t[t.site_id == site_id]
+        if rat:
+            sel = sel[sel.rat == rat]
+        return list(sel.index)
+
+    def typical_params(self, rat: str) -> dict:
+        """同制式全网的典型参数值（数值取中位数，枚举取众数），即“黄金参数”的近似。"""
+        key = (rat, len(self.changes()))
+        if key not in self._typical_cache:
+            vals: dict[str, list] = {}
+            for cid in self.topology.index[self.topology.rat == rat]:
+                for p, v in self.config(cid)["params"].items():
+                    if v is not None and p != "pci":
+                        vals.setdefault(p, []).append(v)
+            out = {}
+            for p, vs in vals.items():
+                if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vs):
+                    m = float(np.median(vs))
+                    out[p] = int(m) if p == "ttt_ms" else m
+                else:
+                    out[p] = max(set(vs), key=vs.count)
+            self._typical_cache = {k: v for k, v in self._typical_cache.items() if k[1] == key[1]}
+            self._typical_cache[key] = out
+        return dict(self._typical_cache[key])
 
     def cosite_cells(self, cell_id: str) -> list[str]:
         me = self.topology.loc[cell_id]
@@ -182,6 +221,8 @@ class NetworkEnv:
         t = dict(ticket_id=f"TT{len(self.tickets) + 1:05d}", time_utc=self.now.isoformat(), cell_id=cell_id,
                  team=team, summary=summary, evidence=evidence, status="open")
         self.tickets.append(t)
+        if self.on_ticket:
+            self.on_ticket(t)
         return t
 
     def advance(self, steps: int) -> pd.Timestamp:

@@ -38,6 +38,11 @@ RULES = [
 ]
 RULE_BY_NAME = {r.name: r for r in RULES}
 
+# 比率类 KPI 的样本量列：(分母列, 类型)。用于计算抽样误差
+SAMPLE_SIZE = {"rrc_sr": ("rrc_att", "ratio"), "drop_rate": ("sess_rel", "ratio"), "ho_sr": ("ho_att", "ratio"),
+               "ho_att_per_sess": ("sess_succ", "rate")}
+AUX_COLS = ("rrc_att", "sess_rel", "ho_att", "sess_succ")   # window_kpis 里的样本量列，不是 KPI
+
 
 def _ratio(n, d):
     return float(n) / float(d) if d and d > 0 else np.nan
@@ -53,6 +58,9 @@ def window_kpis(pm: pd.DataFrame, start, end, min_att: int = 200) -> pd.DataFram
     n = w.groupby("cell_id").size()
     out = pd.DataFrame(index=s.index)
     out["rrc_att"] = s["rrc_att"]
+    out["sess_rel"] = s["sess_rel"]
+    out["ho_att"] = s["ho_att"]
+    out["sess_succ"] = s["sess_succ"]
     out["rrc_sr"] = np.where(s.rrc_att > 0, s.rrc_succ / s.rrc_att.where(s.rrc_att > 0), np.nan)
     out["drop_rate"] = np.where(s.sess_rel > 0, s.sess_drop / s.sess_rel.where(s.sess_rel > 0), np.nan)
     out["ho_sr"] = np.where(s.ho_att > 0, s.ho_succ / s.ho_att.where(s.ho_att > 0), np.nan)
@@ -94,9 +102,35 @@ def baseline_shifts(pm_start: pd.Timestamp, now: pd.Timestamp, window_hours: flo
     return out
 
 
+def _sampling_se(kpi: str, cur: pd.DataFrame, base_n: pd.DataFrame, b: pd.Series) -> pd.Series | None:
+    """比率类 KPI 的抽样标准误（两样本比例检验，合并估计）。
+
+    话务少的小区、短窗口下比率天然抖动。不把这部分噪声算进去，短窗口检测会有大量误报，
+    处置后的效果验证也会误判。基线本身也是小样本估计出来的，所以用当前和基线的合并比例。
+    """
+    n_col, kind = SAMPLE_SIZE.get(kpi, (None, None))
+    if n_col is None:
+        return None
+    n_cur = cur[n_col].astype(float).where(cur[n_col] > 0)
+    n_base = base_n[n_col].reindex(cur.index).astype(float)
+    n_base = n_base.where(n_base > 0)
+    pooled = (cur[kpi] * n_cur + b * n_base) / (n_cur + n_base)
+    inv = 1 / n_cur + 1 / n_base
+    if kind == "rate":       # 每业务切换次数：泊松近似
+        return np.sqrt(pooled.abs() * inv)
+    p = pooled.clip(0.0005, 0.9995)
+    return np.sqrt(p * (1 - p) * inv)
+
+
 def detect(pm: pd.DataFrame, now: pd.Timestamp, window_hours: float = 24, baseline_days: int = 2,
-           z_threshold: float = 4.0, cells: list[str] | None = None, mode: str = "reference") -> pd.DataFrame:
-    """返回每个（小区, KPI）的异常记录：当前值、基线、变化、稳健 z 分数。"""
+           z_threshold: float = 4.0, cells: list[str] | None = None, mode: str = "reference",
+           all_rows: bool = False) -> pd.DataFrame:
+    """返回每个（小区, KPI）的异常记录：当前值、基线、变化、稳健 z 分数。
+
+    all_rows=True 时返回所有（小区, KPI）行并附带 hit 列，用于处置后的效果验证
+    （需要区分“已恢复”和“没有数据”）。
+    """
+    cols = ["cell_id", "kpi", "current", "baseline", "delta", "z", "direction"] + (["hit"] if all_rows else [])
     pm_start = pm["time_utc"].min()
     if cells is not None:
         pm = pm[pm["cell_id"].isin(cells)]
@@ -109,17 +143,21 @@ def detect(pm: pd.DataFrame, now: pd.Timestamp, window_hours: float = 24, baseli
         if not b.empty:
             bases.append(b)
     if cur.empty or not bases:
-        return pd.DataFrame(columns=["cell_id", "kpi", "current", "baseline", "delta", "z", "direction"])
+        return pd.DataFrame(columns=cols)
     panel = pd.concat(bases, keys=range(len(bases)))
     med = panel.groupby(level=1).median()
     mad = (panel - med.reindex(panel.index, level=1)).abs().groupby(level=1).median()
-    rows = []
+    base_n = panel.groupby(level=1)[["rrc_att", "sess_rel", "ho_att", "sess_succ"]].sum()
+    frames = []
     for r in RULES:
         c = cur[r.name]
         b = med[r.name].reindex(c.index)
         spread = 1.4826 * mad[r.name].reindex(c.index)
         floor = (b.abs() * r.floor) if r.relative else pd.Series(r.floor, index=c.index)
         scale = np.maximum(spread.fillna(0), floor / 2)  # 把业务门限也折算进尺度，抑制“基线过稳”导致的虚高 z
+        se = _sampling_se(r.name, cur, base_n, b)
+        if se is not None:
+            scale = np.maximum(scale, se.fillna(0))
         delta = c - b
         z = delta / scale.replace(0, np.nan)
         sig = delta.abs() >= floor
@@ -129,11 +167,15 @@ def detect(pm: pd.DataFrame, now: pd.Timestamp, window_hours: float = 24, baseli
             hit = (z >= z_threshold) & sig
         else:
             hit = (z.abs() >= z_threshold) & sig
-        for cid in c.index[hit.fillna(False)]:
-            rows.append(dict(cell_id=cid, kpi=r.name, current=float(c[cid]), baseline=float(b[cid]),
-                             delta=float(delta[cid]), z=float(z[cid]),
-                             direction="up" if delta[cid] > 0 else "down"))
-    return pd.DataFrame(rows, columns=["cell_id", "kpi", "current", "baseline", "delta", "z", "direction"])
+        f = pd.DataFrame(dict(cell_id=c.index, kpi=r.name, current=c.to_numpy(dtype=float),
+                              baseline=b.to_numpy(dtype=float), delta=delta.to_numpy(dtype=float),
+                              z=z.to_numpy(dtype=float), hit=hit.fillna(False).to_numpy(dtype=bool)))
+        f["direction"] = np.where(f["delta"] > 0, "up", "down")
+        frames.append(f)
+    out = pd.concat(frames, ignore_index=True)
+    if not all_rows:
+        out = out[out["hit"]]
+    return out[cols].reset_index(drop=True)
 
 
 def rank_cells(anoms: pd.DataFrame, topology: pd.DataFrame | None = None, top: int = 30) -> list[dict]:

@@ -132,7 +132,7 @@ def get_kpi_timeseries(env: NetworkEnv, cell_id: str, kpis: list[str] | None = N
             continue
         k = anomaly.window_kpis(g.reset_index(), g.index.min(), g.index.max() + pd.Timedelta(minutes=15), min_att=60)
         rec = k.iloc[0].to_dict() if len(k) else {}
-        rec = {kk: vv for kk, vv in rec.items() if kpis is None or kk in kpis}
+        rec = {kk: vv for kk, vv in rec.items() if kk not in anomaly.AUX_COLS and (kpis is None or kk in kpis)}
         rows.append(dict(time_utc=ts.isoformat(), **_clean(rec)))
     if granularity != "1d" and len(rows) > 96:
         rows = rows[-96:]
@@ -154,8 +154,8 @@ def get_kpi_summary(env: NetworkEnv, cell_ids: list[str], window_hours: float = 
     for c in cell_ids:
         cv = cur.loc[c].to_dict() if c in cur.index else {}
         bv = base.loc[c].to_dict() if c in base.index else {}
-        out.append(dict(cell_id=c, current=_clean({k: v for k, v in cv.items() if k != "rrc_att"}),
-                        baseline=_clean({k: v for k, v in bv.items() if k != "rrc_att"})))
+        out.append(dict(cell_id=c, current=_clean({k: v for k, v in cv.items() if k not in anomaly.AUX_COLS}),
+                        baseline=_clean({k: v for k, v in bv.items() if k not in anomaly.AUX_COLS})))
     return dict(window_hours=window_hours, cells=out)
 
 
@@ -198,7 +198,7 @@ def get_alarms(env: NetworkEnv, cell_id: str | None = None, site_id: str | None 
         s["last"] = max(s["last"], a["raised_utc"])
         s["active"] = s["active"] or not a["cleared_utc"]
     return dict(n=len(out), summary=[dict(cell_id=k.split("|")[0], alarm_type=k.split("|")[1], **v) for k, v in summary.items()],
-                recent=out[-20:])
+                recent=out[-8:])
 
 
 @tool("配置变更记录（谁、何时、改了什么、旧值、新值、原因）。注意：华为的操作日志没有旧值和原因；"
@@ -269,6 +269,36 @@ def check_pci(env: NetworkEnv, cell_id: str) -> dict:
     confusion = {str(p): cs for p, cs in by_pci.items() if len(cs) > 1}
     used = sorted({p for p in pcis.values() if p is not None})
     return dict(cell_id=cell_id, pci=me, conflicts=conflicts, confusions=confusion, pcis_in_use_nearby=used)
+
+
+# 参数偏离典型值多少才算“异常”（日常优化的小幅调整不算）
+PARAM_DEVIATION = {"e_tilt_deg": 3.0, "tx_power_dbm": 3.0, "a3_offset_db": 2.0, "hysteresis_db": 1.0, "cio_db": 3.0}
+
+
+def param_deviations(env: NetworkEnv, cell_id: str) -> list[dict]:
+    rat = env.topology.loc[cell_id].rat
+    typ = env.typical_params(rat)
+    cur = env.config(cell_id)["params"]
+    out = []
+    for p, tol in PARAM_DEVIATION.items():
+        if p in cur and p in typ and abs(float(cur[p]) - float(typ[p])) >= tol:
+            out.append(dict(param=p, current=cur[p], typical=typ[p]))
+    if cur.get("admin_state") == "LOCKED":
+        out.append(dict(param="admin_state", current="LOCKED", typical="UNLOCKED"))
+    return out
+
+
+@tool("参数基线核查：把小区当前参数和同制式全网典型值对比，列出明显偏离的参数。"
+      "变更日志没有旧值（如华为）或没有变更记录时，用它判断参数是否被误改，以及应该恢复到什么值。",
+      cell_id="小区 ID")
+def check_param_baseline(env: NetworkEnv, cell_id: str) -> dict:
+    _check_cell(env, cell_id)
+    rat = env.topology.loc[cell_id].rat
+    cur = env.config(cell_id)["params"]
+    typ = env.typical_params(rat)
+    a3_sum = float(cur.get("a3_offset_db", 0)) + float(cur.get("hysteresis_db", 0))
+    return dict(cell_id=cell_id, rat=rat, current={k: v for k, v in cur.items() if k != "pci"}, typical=typ,
+                deviations=param_deviations(env, cell_id), a3_offset_plus_hysteresis_db=a3_sum)
 
 
 @tool("检索专家知识库：故障树、KPI 与计数器定义、参数含义、处置规范、各厂商差异。用自然语言描述症状或问题。",

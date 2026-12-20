@@ -17,6 +17,7 @@ mcp = ["mcp>=2"]
 adn-sim = "adn.cli:main"
 adn-mcp = "adn.mcp_server:main"
 adn-llm-check = "adn.llm:smoke_test"
+adn-agent = "adn.agent_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

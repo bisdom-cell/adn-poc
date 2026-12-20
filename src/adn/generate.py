@@ -67,8 +67,12 @@ class Scenario:
 
 
 def build_scenario(n_sites: int = 200, days: int = 7, n_faults: int = 15, seed: int = 42, warmup_days: int = 2,
-                   start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc)) -> Scenario:
-    """构建仿真场景并排好故障、干扰项的时间表，但不运行。离线数据集和在线环境共用。"""
+                   start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc),
+                   persistent: bool = False) -> Scenario:
+    """构建仿真场景并排好故障、干扰项的时间表，但不运行。离线数据集和在线环境共用。
+
+    persistent=True 时所有故障都持续到被处理为止（不会自行结束），用于评测和闭环演示。
+    """
     rng = np.random.default_rng(seed + 1000)
     topo = build_topology(n_sites, seed=seed)
     sim = NetworkSimulator(topo, seed=seed, start=start)
@@ -80,7 +84,9 @@ def build_scenario(n_sites: int = 200, days: int = 7, n_faults: int = 15, seed: 
     for ft, cid in _pick_cells(topo, rng, n_faults):
         step = int(rng.integers(min(warmup_days * STEPS_PER_DAY, total // 2), total - 24))
         spec = FAULT_TYPES[ft]
-        if spec.category == "traffic":
+        if persistent:
+            dur = None
+        elif spec.category == "traffic":
             dur = int(rng.integers(16, 25))
         elif spec.category == "physical" and rng.random() < 0.4:
             dur = int(rng.integers(STEPS_PER_DAY // 2, 2 * STEPS_PER_DAY))
@@ -122,9 +128,10 @@ def build_scenario(n_sites: int = 200, days: int = 7, n_faults: int = 15, seed: 
 
 def generate_dataset(out_dir: str | Path, n_sites: int = 200, days: int = 7, n_faults: int = 15,
                      seed: int = 42, warmup_days: int = 2,
-                     start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc), verbose: bool = True) -> dict:
+                     start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc), verbose: bool = True,
+                     persistent: bool = False) -> dict:
     out = Path(out_dir)
-    sc = build_scenario(n_sites, days, n_faults, seed, warmup_days, start)
+    sc = build_scenario(n_sites, days, n_faults, seed, warmup_days, start, persistent)
     sim, labels, total, cm_start, topo = sc.sim, sc.labels, sc.total_steps, sc.cm_start, sc.sim.topo
 
     # ---- 运行
@@ -168,6 +175,7 @@ def generate_dataset(out_dir: str | Path, n_sites: int = 200, days: int = 7, n_f
 
     manifest = dict(
         generated_by="adn.generate", seed=seed, n_sites=n_sites, n_cells=len(topo.cells), days=days,
+        persistent_faults=persistent,
         start_utc=start.isoformat(), end_utc=end_time.isoformat(), step_minutes=STEP_MIN,
         cells_by_rat=dict(Counter(c.rat for c in topo.cells.values())),
         cells_by_vendor=dict(Counter(c.vendor for c in topo.cells.values())),
