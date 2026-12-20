@@ -8,7 +8,7 @@ import pytest
 from adn import anomaly
 from adn.agent.diagnoser import DIAGNOSE_TOOLS, LLMDiagnoser, RuleDiagnoser
 from adn.agent.evidence import collect_evidence
-from adn.agent.incidents import build_incidents, traffic_growth_only
+from adn.agent.incidents import Incident, build_incidents, traffic_growth_only
 from adn.agent.planner import LLMPlanner, TemplatePlanner, plan_template
 from adn.agent.prompts import DIAGNOSER_SYSTEM, PLANNER_SYSTEM, render_evidence
 from adn.agent.schema import ROOT_CAUSES, Action, Diagnosis, Plan
@@ -325,6 +325,7 @@ def test_llm_planner_revises_plan_after_gate_rejection(scenario):
     assert [(a.kind, a.param, a.value) for a in plan.actions] == [("set_param", "a3_offset_db", 3)]
     assert "安全门拒绝" in seen[1]["messages"][-1]["content"] and plan.source == "llm" and plan.usage["llm_calls"] == 2
     assert "a3_offset_db" in seen[0]["messages"][1]["content"] and gate.audit == []
+    assert len(plan.revisions) == 1 and "admin_state" in plan.revisions[0] and plan.to_dict()["revisions"] == plan.revisions
     assert plan_fixes(env, f, plan)
     # 模型给不出合法方案：转人工
     bad, _ = scripted(["不知道怎么办"])
@@ -415,3 +416,104 @@ def test_closed_loop_approval_mode_waits_for_a_human():
     env.advance(24)
     loop.run_cycle()
     assert case.outcome == "auto_resolved"
+
+
+class TransportDiagnoser:
+    """故意误诊：不管什么问题都说是传输闪断（会派给传输团队）。"""
+    name = "stub"
+
+    def diagnose(self, env, inc, ev=None):
+        return Diagnosis(inc.incident_id, "transport_flap", inc.cell_ids[0], 0.9, ["误诊一", "误诊二"], "误诊"), None
+
+
+def test_returned_ticket_goes_to_human_review_and_gets_redispatched():
+    env = NetworkEnv.live(n_sites=40, history_days=2, n_faults=0, seed=23)
+    ops = FieldOps(env, human_fix_hours=6)
+    cell = max(env.sim.topo.layer("LTE"), key=lambda c: c.density).cell_id
+    rec = inject_fault(env.sim, "vswr", cell, np.random.default_rng(3))
+    env.advance(24)
+    loop = ClosedLoop(env, TransportDiagnoser(), TemplatePlanner(), SafetyGate())
+    loop.run_cycle()
+    case = next(c for c in loop.cases if cell in c.incident.cell_ids)
+    first = next(t for t in env.tickets if t["ticket_id"] == case.tickets[0])
+    assert case.state == "ticketed" and first["team"] == "transport" and first["status"] == "open"
+    env.advance(24)                       # 6 小时后：传输团队排查完，退单
+    assert first["status"] == "returned" and not fault_resolved(env.sim, rec["fault_id"])
+    loop.run_cycle()
+    assert len(case.tickets) == 2 and first["ticket_id"] in case.reviewed
+    second = next(t for t in env.tickets if t["ticket_id"] == case.tickets[1])
+    assert second["team"] == "optimization" and "退回" in second["summary"]
+    for _ in range(5):                    # 人工复核 6 小时 + 改派现场 8 小时，然后观察、关单
+        env.advance(24)
+        loop.run_cycle()
+    assert fault_resolved(env.sim, rec["fault_id"]) and ops.handled_by(rec["fault_id"]) == "redispatch"
+    assert case.state == "closed" and first["status"] == second["status"] == "closed"
+    assert sum(e["event"] == "escalated" for e in case.events) == 1   # 只转一次人工，不反复派单
+
+
+def test_ticket_done_with_residual_anomalies_reopens_the_rest():
+    """一个事件里叠了两个故障：修好诊断出的那个之后，剩下的小区放回检测，重新立案、重新派单。"""
+    env = NetworkEnv.live(n_sites=40, history_days=2, n_faults=0, seed=24)
+    ops = FieldOps(env)
+    lte = sorted(env.sim.topo.layer("LTE"), key=lambda c: -c.density)
+    a = lte[0].cell_id
+    b = next(c.cell_id for c in lte if c.site_id != lte[0].site_id)
+    fa = inject_fault(env.sim, "rf_unit_failure", a, np.random.default_rng(4))
+    fb = inject_fault(env.sim, "rf_unit_failure", b, np.random.default_rng(5))
+    env.advance(24)
+    loop = ClosedLoop(env, RuleDiagnoser(), TemplatePlanner(), SafetyGate())
+    detect = loop._detect
+
+    def merged(growth=None):              # 只在第一个周期把两个故障的事件并成一个
+        incs = detect(growth)
+        mine = [i for i in incs if {a, b} & set(i.cell_ids)]
+        if len(loop.cases) == 0 and len(mine) == 2:
+            x, y = mine
+            big = Incident(x.incident_id, x.rat, sorted(x.cells + y.cells, key=lambda c: -c["score"]),
+                           {**x.sites, **y.sites}, x.score + y.score, x.detected_at, x.window_hours,
+                           {**x.anomalies, **y.anomalies})
+            incs = [i for i in incs if i not in mine] + [big]
+        return incs
+
+    loop._detect = merged
+    loop.run_cycle()
+    case = next(c for c in loop.cases if a in c.incident.cell_ids)
+    assert b in case.incident.cell_ids
+    assert case.diagnosis.root_cause_type == "rf_unit_failure" and case.state == "ticketed" and len(case.tickets) == 1
+    first_root = case.diagnosis.root_cause_cell
+    other = b if first_root == a else a
+    for _ in range(8):
+        env.advance(24)
+        loop.run_cycle()
+    assert case.state == "closed" and any("重新立案" in e["detail"] for e in case.events)
+    again = [c for c in loop.cases if c is not case and other in c.incident.cell_ids]
+    assert again and again[0].diagnosis.root_cause_cell == other and again[0].state == "closed"
+    assert fault_resolved(env.sim, fa["fault_id"]) and fault_resolved(env.sim, fb["fault_id"])
+    assert ops.handled_by(fa["fault_id"]) == ops.handled_by(fb["fault_id"]) == "field"
+    field = [t for t in env.tickets if t["team"] == "field_maintenance"]
+    assert len(field) == 2 and all(t["status"] == "closed" for t in field)
+    ours = {tid for c in loop.cases if {a, b} & set(c.incident.cell_ids) for tid in c.tickets}
+    assert not any(t["team"] == "optimization" for t in env.tickets if t["ticket_id"] in ours)   # 全程没有转人工
+
+
+def test_ticket_done_without_recovery_goes_to_human_once():
+    env = NetworkEnv.live(n_sites=40, history_days=2, n_faults=0, seed=25)   # 没有 FieldOps：没人真的去修
+    cell = max(env.sim.topo.layer("LTE"), key=lambda c: c.density).cell_id
+    inject_fault(env.sim, "rf_unit_failure", cell, np.random.default_rng(6))
+    env.advance(24)
+    loop = ClosedLoop(env, RuleDiagnoser(), TemplatePlanner(), SafetyGate())
+    loop.run_cycle()
+    case = next(c for c in loop.cases if cell in c.incident.cell_ids)
+    first = next(t for t in env.tickets if t["ticket_id"] == case.tickets[0])
+    first.update(status="work_done", done_utc=env.now.isoformat(), feedback="已处理完成")   # 现场说修好了，其实没有
+    env.advance(24)
+    loop.run_cycle()
+    assert len(case.tickets) == 2 and case.state == "ticketed"
+    second = next(t for t in env.tickets if t["ticket_id"] == case.tickets[1])
+    assert second["team"] == "optimization" and "没有恢复" in second["summary"]
+    second.update(status="work_done", done_utc=env.now.isoformat(), feedback="已处理完成")
+    for _ in range(3):
+        env.advance(24)
+        loop.run_cycle()
+    assert len(case.tickets) == 2 and case.state == "ticketed"            # 不再反复派单
+    assert sum(e["event"] == "still_degraded" for e in case.events) == 1

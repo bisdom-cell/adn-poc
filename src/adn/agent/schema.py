@@ -100,11 +100,12 @@ class Plan:
     expected_effect: str = ""
     source: str = ""                      # llm / template
     usage: dict = field(default_factory=dict)
+    revisions: list[str] = field(default_factory=list)   # 提交前被安全门预检打回的记录（模型据此修改了方案）
 
     def to_dict(self) -> dict:
         return dict(incident_id=self.incident_id, actions=[a.to_dict() for a in self.actions],
                     rationale=self.rationale, expected_effect=self.expected_effect, source=self.source,
-                    usage=self.usage)
+                    usage=self.usage, revisions=self.revisions)
 
 
 # ---------------------------------------------------------------- 模型提交结果的校验

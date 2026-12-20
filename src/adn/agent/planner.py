@@ -192,19 +192,17 @@ class LLMPlanner:
     def plan(self, env: NetworkEnv, inc: Incident, diag: Diagnosis, ev: dict | None = None) -> tuple[Plan, AgentTrace]:
         if diag.root_cause_type == "no_fault":
             return Plan(inc.incident_id, [], "无故障，不操作", source=self.name), AgentTrace()
-        rejections = 0
+        rejected: list[str] = []
 
         def submit(args: dict):
-            nonlocal rejections
             ok, plan = validate_plan(env, inc.incident_id, args)
             if not ok:
                 return False, plan
-            if self.gate is not None and rejections < self.max_revisions:
+            if self.gate is not None and len(rejected) < self.max_revisions:
                 bad = [v for v in self.gate.review(env, diag, plan, record=False) if v.decision == "reject"]
                 if bad:
-                    rejections += 1
-                    return False, "安全门拒绝了以下动作，请修订后重新提交：" + "；".join(
-                        f"{v.action.describe()}：{v.reason}" for v in bad)
+                    rejected.append("；".join(f"{v.action.describe()}：{v.reason}" for v in bad))
+                    return False, "安全门拒绝了以下动作，请修订后重新提交：" + rejected[-1]
             return True, plan
 
         facts = compact(planning_facts(env, diag, ev))
@@ -218,4 +216,5 @@ class LLMPlanner:
                         trace.error or "决策失败，转人工")
         plan.source = self.name
         plan.usage = trace.usage()
+        plan.revisions = rejected
         return plan, trace

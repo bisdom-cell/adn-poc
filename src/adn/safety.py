@@ -149,12 +149,14 @@ class SafetyGate:
         # 动作与诊断是否匹配
         key = (a.kind, a.param if a.kind == "set_param" else None)
         is_revert = a.kind == "set_param" and self._logged_old_value(env, a.cell_id, a.param, a.value)
+        what = f"{a.kind}{' ' + a.param if a.param else ''}"
         if t == "other_config":
-            check("动作与诊断匹配", a.kind == "set_param" and is_revert,
-                  "这类诊断只允许把近期变更原样回退到日志里的旧值")
+            ok = a.kind == "set_param" and is_revert
+            check("动作与诊断匹配", ok, f"{what} 是把近期变更回退到日志里的旧值" if ok
+                  else "这类诊断只允许把近期变更原样回退到日志里的旧值")
         else:
-            check("动作与诊断匹配", key in ALLOWED.get(t, set()),
-                  f"{t} 不允许 {a.kind}{' ' + a.param if a.param else ''}")
+            ok = key in ALLOWED.get(t, set())
+            check("动作与诊断匹配", ok, f"{t} {'允许' if ok else '不允许'} {what}")
 
         # 硬件、传输告警
         site_cells = set(env.site_cells(site, rat))
@@ -224,7 +226,7 @@ class SafetyGate:
             return
         check("取值范围", True, f"{a.param}={new}")
         old = params.get(a.param)
-        if not check("确有变化", new != old, f"当前值已经是 {old}"):
+        if not check("确有变化", new != old, f"当前值 {old}，目标值 {new}"):
             return
         if a.param == "mlb_enabled":
             check("调整方向", new is True, "只允许开启负载均衡")

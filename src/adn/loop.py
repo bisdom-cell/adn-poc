@@ -61,6 +61,7 @@ class Case:
     watch: set[str] = field(default_factory=set)         # 处理期间不重复立案的小区
     events: list[dict] = field(default_factory=list)
     merged_into: str | None = None
+    reviewed: set[str] = field(default_factory=set)      # 已经因为退单或处理无效转过人工的工单
     traces: dict = field(default_factory=dict)
 
     def log(self, now: pd.Timestamp, event: str, detail: str = ""):
@@ -319,6 +320,7 @@ class ClosedLoop:
         rows = {(r.cell_id, r.kpi): r for r in tab.itertuples()}
         still = recovered = nodata = 0
         score_before = score_after = 0.0
+        still_cells: set[str] = set()
         for key, zb in before.items():
             r = rows.get(key)
             if r is None or r.current != r.current:
@@ -327,6 +329,7 @@ class ClosedLoop:
             score_before += zb
             if r.hit:
                 still += 1
+                still_cells.add(key[0])
                 score_after += min(abs(r.z), 30.0)
             else:
                 recovered += 1
@@ -344,7 +347,8 @@ class ClosedLoop:
         else:
             verdict = "no_effect"
         return dict(verdict=verdict, still=still, recovered=recovered, nodata=nodata, coverage=round(coverage, 2),
-                    score_before=round(score_before, 1), score_after=round(score_after, 1), score_new=round(score_new, 1))
+                    score_before=round(score_before, 1), score_after=round(score_after, 1), score_new=round(score_new, 1),
+                    still_cells=sorted(still_cells))
 
     def _mark_fixed(self, case: Case, when: pd.Timestamp):
         for c in case.watch:
@@ -399,30 +403,71 @@ class ClosedLoop:
         self._say(now, f"{case.case_id} 处置无效，已回滚")
 
     def _check_tickets(self, summary: dict):
-        """已派单的事件：现场处理后 KPI 恢复了就关单。"""
+        """已派单的事件：KPI 恢复了就关单；没恢复就看工单系统里处理团队的反馈。
+
+        - 团队退单（不是本专业的问题）：诊断可能有误，转人工复核。
+        - 团队反馈已处理完，根因站点恢复了但别处还有异常：一个事件里叠了不止一个问题，
+          关掉这张单，把剩下的小区放回检测，下个周期按新的证据重新立案。
+        - 团队反馈已处理完，根因站点却没恢复：处理无效，转人工复核。
+        """
         env, now, cfg = self.env, self.env.now, self.cfg
         by_id = {t["ticket_id"]: t for t in env.tickets}
+        topo = env.topology
+
+        def close(case: Case, fixed_at: pd.Timestamp, text: str):
+            for tid in case.tickets:
+                if tid in by_id and by_id[tid]["status"] != "closed":
+                    by_id[tid].update(status="closed", closed_utc=now.isoformat())
+            case.state, case.closed_at = "closed", now
+            case.outcome = {"ticketed": "ticket_closed"}.get(case.outcome, case.outcome)
+            self._mark_fixed(case, fixed_at)
+            case.log(now, "closed", text)
+            summary["closed"].append(case.case_id)
+            self._say(now, f"{case.case_id} {text}")
+
         for case in self.cases:
             if case.state != "ticketed":
                 continue
             since = max((pd.Timestamp(e["time_utc"]) for e in case.events if e["event"] in ("executed", "escalated")),
                         default=case.opened_at)
-            # 负载类问题白天重、夜里轻，要看满一整天都正常才算恢复
+            tickets = ", ".join(case.tickets)
+            last = by_id.get(case.tickets[-1]) if case.tickets else None
+            status = last["status"] if last else "open"
+            if status == "returned" and last["ticket_id"] not in case.reviewed:
+                case.reviewed.add(last["ticket_id"])
+                self._escalate(case, f"工单 {last['ticket_id']} 被 {last['team']} 团队退回（{last.get('feedback', '')}），请人工复核诊断")
+                continue
+            if status != "work_done":
+                # 没有“已处理”的反馈：要看满一整天都正常才认为是自己恢复了。
+                # 半夜话务少，短窗口看不出轻微劣化，只看几小时会把还没好的问题关掉，第二天又重新立案。
+                need = max(24.0, cfg.observe_hours)
+                if now - since >= pd.Timedelta(hours=need) and self._assess(case, need)["verdict"] == "resolved":
+                    close(case, now, f"网络已恢复，关闭工单 {tickets}")
+                continue
+            # 处理团队反馈已处理完：再观察一个窗口（负载类问题白天重、夜里轻，要看满一整天）
+            done = pd.Timestamp(last["done_utc"])
             need = 24.0 if category_of(case.diagnosis.root_cause_type) == "traffic" else cfg.observe_hours
-            if now - since < pd.Timedelta(hours=need):
+            if now - done < pd.Timedelta(hours=need):
                 continue
             res = self._assess(case, need)
-            if res["verdict"] != "resolved":
+            if res["verdict"] == "resolved":
+                close(case, done, f"网络已恢复，关闭工单 {tickets}")
                 continue
-            for tid in case.tickets:
-                if tid in by_id and by_id[tid]["status"] == "open":
-                    by_id[tid].update(status="closed", closed_utc=now.isoformat())
-            case.state, case.closed_at = "closed", now
-            case.outcome = {"ticketed": "ticket_closed"}.get(case.outcome, case.outcome)
-            self._mark_fixed(case, now)
-            case.log(now, "closed", f"网络已恢复，关闭工单 {', '.join(case.tickets)}")
-            summary["closed"].append(case.case_id)
-            self._say(now, f"{case.case_id} 网络已恢复，关闭工单 {', '.join(case.tickets)}")
+            if last["ticket_id"] in case.reviewed:
+                continue
+            root = case.diagnosis.root_cause_cell
+            at_root = set(env.site_cells(topo.loc[root].site_id, topo.loc[root].rat)) if env.has_cell(root) else set()
+            residual = [c for c in res["still_cells"] if c not in at_root]
+            if at_root and res["recovered"] > 0 and len(residual) == len(res["still_cells"]):
+                close(case, done, f"工单 {tickets} 已处理完，根因站点恢复；另有 {len(residual)} 个小区仍然异常，"
+                                  f"应该是别的问题，放回检测重新立案")
+            elif last["team"] != "optimization":
+                case.reviewed.add(last["ticket_id"])
+                self._escalate(case, f"工单 {last['ticket_id']} 反馈已处理完，但网络没有恢复"
+                                     f"（{res['still']} 项仍异常），请人工复核诊断")
+            else:
+                case.reviewed.add(last["ticket_id"])
+                case.log(now, "still_degraded", f"人工工单 {last['ticket_id']} 反馈已处理完，仍有 {res['still']} 项异常，保持在办")
 
     def _retry_deferred(self):
         for case in self.cases:
