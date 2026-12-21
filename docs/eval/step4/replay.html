@@ -70,6 +70,7 @@ h1 { font-size: 24px; line-height: 1.3; font-weight: 650; margin: 0 0 10px; lett
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; overflow: hidden; margin-top: 14px; }
 .tile { padding: 13px 14px 12px; min-width: 0; box-shadow: 1px 0 0 var(--rule), 0 1px 0 var(--rule); }
 .tile-l { font-size: 12px; color: var(--ink-2); margin: 0 0 4px; }
+.tiles-note { color: var(--ink-2); font-size: 12.5px; margin: 8px 2px 0; }
 .tile-v { font-size: 26px; font-weight: 650; line-height: 1.15; margin: 0; white-space: nowrap; }
 .tile-v small { font-size: 13px; font-weight: 400; color: var(--ink-2); margin-left: 3px; }
 .tile-c { font-size: 12px; color: var(--ink-2); margin: 5px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -409,6 +410,7 @@ tr.pick:hover td { background: var(--inset); }
           '显示故障真值'),
         refs.sys = h('span', { class: 'kv' })),
       refs.tiles = h('div', { class: 'tiles' }),
+      refs.tilesNote = h('p', { class: 'tiles-note' }),
 
       h('section', { class: 'sec' },
         h('div', { class: 'sec-h' }, h('span', { class: 'sec-n', text: '01' }), h('h2', { text: '按时间回放' }),
@@ -519,6 +521,18 @@ tr.pick:hover td { background: var(--inset); }
         h('p', { class: 'tile-v' }, String(val(a)), of && h('small', { text: '/ ' + of(a) }), unit && h('small', { text: unit })),
         h('p', { class: 'tile-c', text: b ? `${other.meta.label}：${txt(b)}` : (sub ? sub(a) : '\u00a0') }));
     }));
+    // 两次运行修好的故障不完全相同时，各自的平均恢复用时不能直接比：补一行，只算两边都修好的故障
+    let note = '';
+    if (sameWorld()) {
+      const pairs = RUNS[0].faults.map(f => [f, RUNS[1].faultById[f.fault_id]]);
+      const both = pairs.filter(([p, q]) => p.mttr_h != null && q.mttr_h != null);
+      if (both.length && pairs.some(([p, q]) => (p.mttr_h == null) !== (q.mttr_h == null))) {
+        const mean = k => num(both.reduce((sum, pq) => sum + pq[k].mttr_h, 0) / both.length);
+        note = `两次运行修好的故障不完全相同，上面的平均恢复用时不能直接比。只算两边都修好的 ${both.length} 个故障：` +
+          `${RUNS[0].meta.label} ${mean(0)} 小时，${RUNS[1].meta.label} ${mean(1)} 小时。`;
+      }
+    }
+    refs.tilesNote.textContent = note; refs.tilesNote.hidden = !note;
   }
 
   function renderPlay() {
