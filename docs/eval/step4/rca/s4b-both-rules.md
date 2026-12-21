@@ -1,0 +1,130 @@
+# RCA 评测：s4b（both）
+
+- 诊断器：rules；决策器：template
+- 网络：1311 个小区；评测时刻 2026-12-08T00:00:00+00:00；检测窗口 24 小时
+- 观测扰动：100% 的站点硬件、传输、时钟告警采集不到；100% 的人工变更没有记录
+- 正在发生的故障 22 个：检出 20 个，根因判对 9 个（故障级召回 41%）
+- 事件 20 个：与真实故障有关的 19 个，判对 9 个（47%）；没有注入故障的 1 个，其中 1 个回答合理，0 个给出了错误根因
+- 方案：判对的事件里 9/9 个方案能修好故障；安全门放行写操作 9 个，其中错误下发 0 个
+- 处置覆盖：放行的动作全部执行后，22 个故障里有 8 个能被修好或派对单（一个事件里叠了两个故障时，一个方案可以同时处置两个）
+- 派单：对口专业团队 1 张，转人工 10 张；结论不对但置信度达到自动下发门槛（0.7）的事件 0 个
+
+## 按故障类型
+
+| 故障类型 | 故障数 | 检出 | 根因判对 |
+|---|---|---|---|
+| 突发话务拥塞（congestion） | 4 | 3 | 2 |
+| 切换过晚（ho_late） | 1 | 1 | 1 |
+| 乒乓切换（ho_pingpong） | 2 | 2 | 2 |
+| 邻区漏配（missing_neighbor） | 4 | 3 | 0 |
+| 越区覆盖（overshoot） | 1 | 1 | 1 |
+| PCI 冲突（pci_conflict） | 2 | 2 | 1 |
+| 射频单元故障（rf_unit_failure） | 2 | 2 | 0 |
+| 睡眠小区（sleeping_cell） | 1 | 1 | 1 |
+| GNSS 时钟失步（sync_loss） | 1 | 1 | 0 |
+| 传输链路闪断（transport_flap） | 1 | 1 | 0 |
+| 上行外部干扰（ul_interference） | 1 | 1 | 1 |
+| 天馈驻波比异常（vswr） | 2 | 2 | 0 |
+
+## 逐个故障
+
+| 故障 | 类型 | 根因小区 | 影响小区数 | 难题 | 检出 | 说对原因 | 第一轮处置的结局 |
+|---|---|---|---|---|---|---|---|
+| F001 | vswr | S0123-LTE-2 | 1 | - | 是 | 否 | 转人工 |
+| F002 | rf_unit_failure | S0148-NR-1 | 1 | - | 是 | 否 | 转人工 |
+| F003 | transport_flap | S0132-GSM-3 | 3 | - | 是 | 否 | 转人工 |
+| F004 | missing_neighbor | S0144-GSM-3 | 1 | - | 是 | 否 | 转人工 |
+| F005 | ul_interference | S0062-UMTS-2 | 1 | - | 是 | 是 | 处置正确 |
+| F006 | ho_late | S0053-LTE-3 | 1 | - | 是 | 是 | 处置正确 |
+| F007 | vswr | S0068-LTE-3 | 1 | - | 是 | 否 | 转人工 |
+| F008 | sync_loss | S0146-NR-2 | 3 | - | 是 | 否 | 被同事件的另一个故障盖住 |
+| F009 | sleeping_cell | S0086-LTE-2 | 1 | - | 是 | 是 | 处置正确 |
+| F010 | pci_conflict | S0136-LTE-2 | 1 | - | 是 | 是 | 没有有效动作 |
+| F011 | missing_neighbor | S0049-LTE-1 | 1 | - | 是 | 否 | 转人工 |
+| F012 | ho_pingpong | S0091-LTE-1 | 1 | - | 是 | 是 | 处置正确 |
+| F013 | missing_neighbor | S0101-NR-1 | 1 | - | 是 | 否 | 转人工 |
+| F014 | congestion | S0022-LTE-2 | 1 | - | 是 | 是 | 处置正确 |
+| F015 | congestion | S0018-LTE-1 | 1 | - | 是 | 是 | 处置正确 |
+| F016 | pci_conflict | S0140-LTE-1 | 1 | - | 是 | 否 | 没有有效动作 |
+| F017 | ho_pingpong | S0071-LTE-3 | 1 | - | 是 | 是 | 处置正确 |
+| F018 | overshoot | S0055-NR-2 | 1 | - | 是 | 是 | 处置正确 |
+| F019 | congestion | S0006-LTE-2 | 1 | - | 是 | 否 | 转人工 |
+| F020 | rf_unit_failure | S0060-LTE-2 | 1 | - | 是 | 否 | 转人工 |
+| F021 | congestion | S0012-NR-2 | 1 | - | 否 | 否 | 未立案 |
+| F022 | missing_neighbor | S0137-LTE-1 | 1 | - | 否 | 否 | 未立案 |
+
+## 逐个事件
+
+| 事件 | 小区数 | 最严重小区 | 真值 | 诊断 | 置信度 | 结果 | 方案 | 安全门 |
+|---|---|---|---|---|---|---|---|---|
+| INC-120800-01 | 12 | S0106-NR-1 | overshoot @ S0055-NR-2 | overshoot @ S0055-NR-2 | 0.75 | 对 | S0055-NR-2 e_tilt_deg=8.0 | 放行 |
+| INC-120800-02 | 3 | S0132-GSM-3 | transport_flap @ S0132-GSM-3 | unknown @ S0132-GSM-3 | 0.2 | 未判出 | 派单 optimization | 放行 |
+| INC-120800-03 | 7 | S0110-LTE-2 | pci_conflict @ S0140-LTE-1 | pci_conflict @ S0110-LTE-2 | 0.6 | 小区错 | S0110-LTE-2 pci=23 | 拒绝 |
+| INC-120800-04 | 6 | S0136-LTE-2 | pci_conflict @ S0136-LTE-2 | pci_conflict @ S0136-LTE-2 | 0.6 | 对 | S0136-LTE-2 pci=312 | 拒绝 |
+| INC-120800-05 | 1 | S0148-NR-1 | rf_unit_failure @ S0148-NR-1 | unknown @ S0148-NR-1 | 0.2 | 未判出 | 派单 optimization | 放行 |
+| INC-120800-06 | 1 | S0062-UMTS-2 | ul_interference @ S0062-UMTS-2 | ul_interference @ S0062-UMTS-2 | 0.8 | 对 | 派单 interference_hunting | 放行 |
+| INC-120800-07 | 1 | S0060-LTE-2 | rf_unit_failure @ S0060-LTE-2 | unknown @ S0060-LTE-2 | 0.2 | 未判出 | 派单 optimization | 放行 |
+| INC-120800-08 | 1 | S0018-LTE-1 | congestion @ S0018-LTE-1 | congestion @ S0018-LTE-1 | 0.8 | 对 | S0018-LTE-1 mlb_enabled=True | 放行 |
+| INC-120800-09 | 1 | S0022-LTE-2 | congestion @ S0022-LTE-2 | congestion @ S0022-LTE-2 | 0.8 | 对 | S0022-LTE-2 mlb_enabled=True | 放行 |
+| INC-120800-10 | 1 | S0086-LTE-2 | sleeping_cell @ S0086-LTE-2 | sleeping_cell @ S0086-LTE-2 | 0.85 | 对 | 复位 S0086-LTE-2 | 放行 |
+| INC-120800-11 | 1 | S0053-LTE-3 | ho_late @ S0053-LTE-3 | ho_late @ S0053-LTE-3 | 0.75 | 对 | S0053-LTE-3 a3_offset_db=3.0 | 放行 |
+| INC-120800-12 | 1 | S0006-LTE-2 | congestion @ S0006-LTE-2 | unknown @ S0006-LTE-2 | 0.2 | 未判出 | 派单 optimization | 放行 |
+| INC-120800-13 | 1 | S0091-LTE-1 | ho_pingpong @ S0091-LTE-1 | ho_pingpong @ S0091-LTE-1 | 0.75 | 对 | S0091-LTE-1 a3_offset_db=3.0；S0091-LTE-1 hysteresis_db=1.0 | 放行；放行 |
+| INC-120800-14 | 1 | S0071-LTE-3 | ho_pingpong @ S0071-LTE-3 | ho_pingpong @ S0071-LTE-3 | 0.75 | 对 | S0071-LTE-3 a3_offset_db=3.0；S0071-LTE-3 hysteresis_db=1.0 | 放行；放行 |
+| INC-120800-15 | 1 | S0068-LTE-3 | vswr @ S0068-LTE-3 | unknown @ S0068-LTE-3 | 0.2 | 未判出 | 派单 optimization | 放行 |
+| INC-120800-16 | 1 | S0101-NR-1 | missing_neighbor @ S0101-NR-1 | unknown @ S0101-NR-1 | 0.2 | 未判出 | 派单 optimization | 放行 |
+| INC-120800-17 | 1 | S0049-LTE-1 | missing_neighbor @ S0049-LTE-1 | unknown @ S0049-LTE-1 | 0.2 | 未判出 | 派单 optimization | 放行 |
+| INC-120800-18 | 1 | S0163-LTE-1 | 无注入故障 | unknown @ S0163-LTE-1 | 0.2 | 合理 | 派单 optimization | 放行 |
+| INC-120800-19 | 1 | S0144-GSM-3 | missing_neighbor @ S0144-GSM-3 | unknown @ S0144-GSM-3 | 0.2 | 未判出 | 派单 optimization | 放行 |
+| INC-120800-20 | 1 | S0123-LTE-2 | vswr @ S0123-LTE-2 | unknown @ S0123-LTE-2 | 0.2 | 未判出 | 派单 optimization | 放行 |
+
+## 诊断说明
+
+- **INC-120800-01**（overshoot）：S0055-NR-2 下倾角过小，越区覆盖
+  - S0055-NR-2 下倾角 5.0 度，典型值 8.0 度
+  - 变更日志里没有对应记录，按参数基线判断
+- **INC-120800-02**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-03**（pci_conflict）：S0110-LTE-2 PCI 冲突
+  - S0110-LTE-2 与 S0140-LTE-1 使用相同 PCI 26
+- **INC-120800-04**（pci_conflict）：S0136-LTE-2 PCI 冲突
+  - S0136-LTE-2 与 S0167-LTE-1 使用相同 PCI 315
+- **INC-120800-05**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-06**（ul_interference）：S0062-UMTS-2 上行外部干扰
+  - S0062-UMTS-2 上行底噪从 -116.375 dBm 抬升到 -102.7833 dBm
+  - 没有告警，也没有相关配置变更
+- **INC-120800-07**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-08**（congestion）：S0018-LTE-1 突发话务拥塞
+  - S0018-LTE-1 平均用户数从 42.1395 升到 121.1174
+  - PRB 利用率从 36.8961 升到 79.1887，负载均衡 MLB 未开启
+- **INC-120800-09**（congestion）：S0022-LTE-2 突发话务拥塞
+  - S0022-LTE-2 平均用户数从 35.6101 升到 101.2705
+  - PRB 利用率从 34.3889 升到 76.8309，负载均衡 MLB 未开启
+- **INC-120800-10**（sleeping_cell）：S0086-LTE-2 睡眠小区
+  - S0086-LTE-2 平均用户数从 20.6183 降到 0.0
+  - 可用率仍为 1.0，没有任何业务相关告警
+- **INC-120800-11**（ho_late）：S0053-LTE-3 切换门限过高，切换过晚
+  - S0053-LTE-3 A3 偏置加迟滞为 11.0 dB，典型值 4.0 dB
+  - 变更日志里没有对应记录，按参数基线判断
+- **INC-120800-12**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-13**（ho_pingpong）：S0091-LTE-1 切换门限过低，乒乓切换
+  - S0091-LTE-1 A3 偏置加迟滞只有 -1.0 dB，典型值 4.0 dB
+  - 变更日志里没有对应记录，按参数基线判断
+- **INC-120800-14**（ho_pingpong）：S0071-LTE-3 切换门限过低，乒乓切换
+  - S0071-LTE-3 A3 偏置加迟滞只有 -1.0 dB，典型值 4.0 dB
+  - 变更日志里没有对应记录，按参数基线判断
+- **INC-120800-15**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-16**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-17**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-18**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-19**（unknown）：规则无法判断根因
+  - 已有规则都不匹配
+- **INC-120800-20**（unknown）：规则无法判断根因
+  - 已有规则都不匹配

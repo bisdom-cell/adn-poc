@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<meta name="claude:search" content="ADN 自动驾驶网络 PoC 的 L4 闭环回放页面。按时间回放一次仿真闭环运行：每个 KPI 劣化事件的立案、根因诊断、处置方案、安全门审核、下发或派单、验证和关单，并对照故障真值。可以在同一个网络场景上对比模型 Agent 和规则基线，查看每个故障的发现用时和恢复用时。">
+<style>
+:root {
+  color-scheme: light;
+  --plane: #f9f9f9; --surface: #ffffff; --inset: #f3f3f1; --ink: #191919; --ink-2: #666666; --dot: #b9b9b6;
+  --rule: #e7e7e7; --axis: #c2c2c2; --ring: rgba(11, 11, 11, .10);
+  --auto: #257de0; --human: #f47230; --field: #00b894; --good: #0aac23; --critical: #dc3c3d;
+  --wash: rgba(37, 125, 224, .10); --sel: rgba(37, 125, 224, .07);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --plane: #0b0b0b; --surface: #191919; --inset: #222222; --ink: #efefef; --ink-2: #9c9c9c; --dot: #565656;
+    --rule: #303030; --axis: #474747; --ring: rgba(255, 255, 255, .10);
+    --auto: #338ced; --human: #e76624; --field: #00a888; --good: #0aac23; --critical: #dc3c3d;
+    --wash: rgba(51, 140, 237, .16); --sel: rgba(51, 140, 237, .12);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --plane: #0b0b0b; --surface: #191919; --inset: #222222; --ink: #efefef; --ink-2: #9c9c9c; --dot: #565656;
+  --rule: #303030; --axis: #474747; --ring: rgba(255, 255, 255, .10);
+  --auto: #338ced; --human: #e76624; --field: #00a888; --good: #0aac23; --critical: #dc3c3d;
+  --wash: rgba(51, 140, 237, .16); --sel: rgba(51, 140, 237, .12);
+}
+* { box-sizing: border-box; }
+html { height: 100%; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; min-height: 100%; background: var(--plane); color: var(--ink);
+  font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.app { max-width: 1280px; margin: 0 auto; padding: 28px 24px 56px; }
+.boot { color: var(--ink-2); padding: 48px 0; }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--auto); outline-offset: 2px; border-radius: 4px; }
+
+/* 页头 */
+.eyebrow { font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .14em; color: var(--ink-2); margin: 0 0 10px; }
+h1 { font-size: 24px; line-height: 1.3; font-weight: 650; margin: 0 0 10px; letter-spacing: .01em; }
+.lede { margin: 0; max-width: 92ch; color: var(--ink-2); }
+.lede b { color: var(--ink); font-weight: 600; }
+.facts { display: flex; flex-wrap: wrap; gap: 6px 8px; margin: 14px 0 0; padding: 0; list-style: none; }
+.facts li { border: 1px solid var(--ring); background: var(--surface); border-radius: 999px; padding: 2px 11px; font-size: 12.5px; color: var(--ink-2); }
+.facts li b { color: var(--ink); font-weight: 600; }
+
+/* 分区标题 */
+.sec { margin-top: 34px; }
+.sec-h { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 0 0 12px; }
+.sec-h h2 { font-size: 16px; font-weight: 650; margin: 0; }
+.sec-n { font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--ink-2); letter-spacing: .1em; }
+.sec-note { color: var(--ink-2); font-size: 12.5px; margin: 0; flex: 1 1 320px; }
+.card { background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; }
+
+/* 运行切换 */
+.seg { display: inline-flex; border: 1px solid var(--ring); border-radius: 9px; background: var(--inset); padding: 2px; gap: 2px; }
+.seg button { border: 0; background: transparent; padding: 4px 14px; border-radius: 7px; cursor: pointer; color: var(--ink-2); font-size: 13px; }
+.seg button[aria-pressed="true"] { background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: 0 0 0 1px var(--ring); }
+.switch { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); cursor: pointer; user-select: none; }
+.switch input { width: 15px; height: 15px; margin: 0; accent-color: var(--auto); }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin: 22px 0 0; }
+
+/* 指标 */
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; overflow: hidden; margin-top: 14px; }
+.tile { padding: 13px 14px 12px; min-width: 0; box-shadow: 1px 0 0 var(--rule), 0 1px 0 var(--rule); }
+.tile-l { font-size: 12px; color: var(--ink-2); margin: 0 0 4px; }
+.tile-v { font-size: 26px; font-weight: 650; line-height: 1.15; margin: 0; white-space: nowrap; }
+.tile-v small { font-size: 13px; font-weight: 400; color: var(--ink-2); margin-left: 3px; }
+.tile-c { font-size: 12px; color: var(--ink-2); margin: 5px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* 时间轴 */
+.scrub { padding: 14px 16px 12px; display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; align-items: center; }
+.ctl { display: flex; gap: 6px; }
+.ctl button { width: 34px; height: 34px; border-radius: 9px; border: 1px solid var(--ring); background: var(--surface); cursor: pointer; display: grid; place-items: center; }
+.ctl button:hover { background: var(--inset); }
+.ctl button.play { background: var(--ink); border-color: var(--ink); }
+.ctl button.play svg { fill: var(--surface); }
+.ctl svg { width: 14px; height: 14px; fill: var(--ink); }
+.track { min-width: 0; }
+.track svg { display: block; width: 100%; height: 40px; overflow: visible; }
+.track input[type=range] { width: 100%; margin: 0; display: block; accent-color: var(--ink); }
+.now { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; border-top: 1px solid var(--rule); padding-top: 10px; margin-top: 4px; }
+.now-t { font-weight: 650; font-size: 15px; }
+.now-x { color: var(--ink-2); font-size: 13px; }
+.act-bar { fill: var(--axis); }
+.act-bar.on { fill: var(--ink); }
+.tick-l { fill: var(--ink-2); font-size: 10.5px; }
+.tick-g { stroke: var(--rule); stroke-width: 1; }
+
+/* 地图 + 列表 */
+.stage { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 14px; margin-top: 14px; }
+@media (max-width: 920px) { .stage { grid-template-columns: 1fr; } }
+.map { padding: 12px 12px 10px; }
+.map > svg { display: block; width: 100%; height: auto; }
+.map-plane { fill: var(--inset); }
+.grid-l { stroke: var(--rule); stroke-width: 1; }
+.site { fill: var(--dot); }
+.site.hit { fill: var(--ink-2); }
+.link { stroke: var(--ink-2); stroke-width: 1; stroke-dasharray: 2 3; opacity: .7; }
+.scale-l { stroke: var(--ink-2); stroke-width: 1.5; }
+.scale-t { fill: var(--ink-2); font-size: 10.5px; }
+.ch-auto { --c: var(--auto); } .ch-field { --c: var(--field); } .ch-human { --c: var(--human); } .ch-none { --c: var(--ink-2); }
+.mk > .mk-s { fill: var(--surface); stroke: var(--c); stroke-width: 2.2; }
+.mk.is-done > .mk-s { fill: var(--c); stroke: var(--surface); stroke-width: 1.6; }
+.mk.is-pending > .mk-s { stroke-dasharray: 3 2.4; }
+.mk-core { fill: var(--c); }
+.mk-check { fill: none; stroke: #ffffff; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.mk-hit { fill: transparent; cursor: pointer; }
+.mk-sel { fill: none; stroke: var(--ink); stroke-width: 1.5; }
+.mk-n { fill: var(--ink); font-size: 9.5px; font-weight: 700; }
+.truth { fill: none; stroke: var(--ink-2); stroke-width: 1.3; stroke-dasharray: 3 3; }
+.truth.miss { stroke: var(--critical); stroke-width: 1.8; }
+.truth-b { fill: var(--critical); }
+.truth-bt { fill: #ffffff; font-size: 9px; font-weight: 700; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 2px 0; padding: 0; list-style: none; font-size: 12px; color: var(--ink-2); }
+.legend li { display: inline-flex; align-items: center; gap: 6px; }
+.legend svg { width: 18px; height: 18px; flex: none; overflow: visible; }
+
+.list { display: flex; flex-direction: column; min-height: 0; }
+.list-h { display: flex; justify-content: space-between; align-items: baseline; padding: 12px 16px 8px; border-bottom: 1px solid var(--rule); gap: 12px; }
+.list-h b { font-weight: 650; }
+.list-h span { color: var(--ink-2); font-size: 12.5px; }
+.rows { list-style: none; margin: 0; padding: 4px; overflow: auto; flex: 1 1 0; min-height: 360px; }
+@media (max-width: 920px) { .rows { flex: none; max-height: 460px; min-height: 0; } }
+.rows li + li { border-top: 1px solid var(--rule); }
+.row { display: grid; grid-template-columns: 22px 1fr auto; gap: 2px 10px; width: 100%; text-align: left; border: 0; background: transparent; padding: 9px 10px; border-radius: 8px; cursor: pointer; align-items: start; }
+.row:hover { background: var(--inset); }
+.row[aria-current="true"] { background: var(--sel); box-shadow: inset 2px 0 0 var(--auto); }
+.row svg { width: 20px; height: 20px; overflow: visible; margin-top: 1px; }
+.row-a { min-width: 0; }
+.row-t { font-weight: 600; overflow-wrap: anywhere; }
+.row-s { color: var(--ink-2); font-size: 12.5px; }
+.row-r { text-align: right; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
+.row.dim .row-t { font-weight: 400; color: var(--ink-2); }
+.empty { color: var(--ink-2); padding: 28px 16px; margin: 0; }
+.ok, .bad { white-space: nowrap; color: var(--ink); }
+.ok::before { content: "✓ "; color: var(--good); font-weight: 700; }
+.bad::before { content: "✕ "; color: var(--critical); font-weight: 700; }
+
+/* 事件详情 */
+.detail { padding: 18px 20px 20px; }
+.d-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 14px; }
+.d-id { font-size: 13px; color: var(--ink-2); }
+.d-title { font-size: 19px; font-weight: 650; margin: 0; }
+.chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--ring); border-radius: 999px; padding: 1px 10px 1px 6px; font-size: 12.5px; background: var(--surface); white-space: nowrap; }
+.chip svg { width: 16px; height: 16px; overflow: visible; }
+.chip.plain { padding-left: 10px; color: var(--ink-2); }
+.d-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr); gap: 24px 32px; }
+@media (max-width: 920px) { .d-grid { grid-template-columns: 1fr; } }
+.blk + .blk { margin-top: 18px; }
+.blk h3 { font-size: 12px; font-weight: 600; color: var(--ink-2); margin: 0 0 6px; letter-spacing: .04em; }
+.blk p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.blk ul, .blk ol { margin: 0; padding-left: 1.25em; }
+.blk li { margin: 2px 0; overflow-wrap: anywhere; }
+.kv { color: var(--ink-2); font-size: 13px; }
+.kv b { color: var(--ink); font-weight: 600; }
+.truthbox { border-left: 2px solid var(--axis); padding: 2px 0 2px 12px; }
+.act { border: 1px solid var(--ring); border-radius: 10px; padding: 9px 12px; }
+.act + .act { margin-top: 8px; }
+.act-top { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; flex-wrap: wrap; }
+.act-name { font-weight: 600; overflow-wrap: anywhere; }
+.dec { font-size: 12.5px; white-space: nowrap; }
+.dec::before { font-weight: 700; margin-right: 4px; }
+.dec.approve::before { content: "✓"; color: var(--good); }
+.dec.reject::before { content: "✕"; color: var(--critical); }
+.dec.defer::before, .dec.needs_approval::before { content: "⏸"; color: var(--ink-2); }
+.act-why { color: var(--ink-2); font-size: 12.5px; margin: 2px 0 0; overflow-wrap: anywhere; }
+details { margin-top: 6px; }
+summary { cursor: pointer; color: var(--ink-2); font-size: 12.5px; }
+summary:hover { color: var(--ink); }
+.checks { list-style: none; padding: 0 !important; margin: 6px 0 0 !important; font-size: 12.5px; columns: 2 220px; column-gap: 20px; }
+.checks li { break-inside: avoid; color: var(--ink-2); }
+.checks li::before { content: "✓ "; color: var(--good); font-weight: 700; }
+.checks li.no { color: var(--ink); }
+.checks li.no::before { content: "✕ "; color: var(--critical); }
+.steps { list-style: none; padding: 0 !important; margin: 8px 0 0 !important; font-size: 12.5px; }
+.steps li { display: grid; grid-template-columns: 44px 1fr; gap: 0 8px; padding: 5px 0; border-top: 1px solid var(--rule); }
+.steps .st-r { color: var(--ink-2); }
+.steps .st-c { overflow-wrap: anywhere; }
+.steps .st-o { color: var(--ink-2); overflow-wrap: anywhere; }
+.chart-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+.link-b { border: 0; background: transparent; color: var(--ink-2); cursor: pointer; font-size: 12.5px; padding: 0; text-decoration: underline; text-underline-offset: 3px; }
+.link-b:hover { color: var(--ink); }
+.kpi { margin: 0 0 6px; }
+.kpi figcaption { font-size: 12.5px; font-weight: 600; margin: 0 0 2px; }
+.kpi svg { display: block; width: 100%; overflow: visible; }
+.k-grid { stroke: var(--rule); stroke-width: 1; }
+.k-axis { stroke: var(--axis); stroke-width: 1; }
+.k-tick { fill: var(--ink-2); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.k-line { fill: none; stroke: var(--auto); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.k-base { stroke: var(--ink-2); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.k-mark { stroke: var(--axis); stroke-width: 1; }
+.k-mark.truth-m { stroke: var(--ink-2); stroke-dasharray: 2 3; }
+.k-lab { fill: var(--ink-2); font-size: 10.5px; }
+.k-halo { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
+.k-now { stroke: var(--ink); stroke-width: 1; }
+.k-cross { stroke: var(--ink-2); stroke-width: 1; }
+.k-dot { fill: var(--auto); stroke: var(--surface); stroke-width: 2; }
+.tbl-wrap { overflow: auto; max-height: 320px; border: 1px solid var(--ring); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-weight: 600; color: var(--ink-2); background: var(--surface); position: sticky; top: 0; white-space: nowrap; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+.evlog { list-style: none; padding: 0 !important; margin: 0 !important; font-size: 13px; }
+.evlog li { display: grid; grid-template-columns: 84px 1fr; gap: 0 10px; padding: 5px 0; border-top: 1px solid var(--rule); }
+.evlog li:first-child { border-top: 0; }
+.evlog .ev-t { color: var(--ink-2); font-size: 12px; padding-top: 1px; }
+.evlog .ev-n { font-weight: 600; }
+.evlog .ev-d { color: var(--ink-2); overflow-wrap: anywhere; }
+.evlog li.future { opacity: .42; }
+
+/* 故障生命周期 */
+.life { padding: 14px 16px 12px; }
+.life > svg { display: block; width: 100%; overflow: visible; }
+.l-day { stroke: var(--rule); stroke-width: 1; }
+.l-row { fill: transparent; }
+.l-row.alt { fill: var(--inset); opacity: .55; }
+.l-id { fill: var(--ink); font-size: 12px; font-weight: 600; }
+.l-ty { fill: var(--ink); font-size: 12px; }
+.l-tag { fill: var(--ink-2); font-size: 10.5px; }
+.l-run { fill: var(--ink-2); font-size: 10.5px; }
+.l-val { fill: var(--ink); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.l-val.none { fill: var(--ink-2); }
+.l-lat { stroke: var(--ink-2); stroke-width: 2; stroke-dasharray: 1.5 3.5; stroke-linecap: round; }
+.l-lat.miss { stroke: var(--critical); }
+.l-seg { fill: var(--c); }
+.l-seg.open { fill: var(--axis); }
+.l-cap { stroke: var(--surface); stroke-width: 2; }
+.l-end { fill: var(--critical); }
+.l-hit { fill: transparent; cursor: pointer; }
+.l-now { stroke: var(--ink); stroke-width: 1; }
+.l-nowt { fill: var(--ink); font-size: 10.5px; font-weight: 600; }
+.life .legend { margin: 2px 0 10px; }
+.sw { width: 22px !important; height: 10px !important; }
+
+.card.tablecard { overflow: hidden; }
+.card.tablecard .tbl-wrap { border: 0; border-radius: 0; max-height: none; }
+tr.pick { cursor: pointer; }
+tr.pick:hover td { background: var(--inset); }
+.tagl { color: var(--ink-2); font-size: 12px; }
+.foot { margin-top: 30px; color: var(--ink-2); font-size: 12.5px; max-width: 100ch; }
+.foot p { margin: 0 0 6px; }
+.foot code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--inset); padding: 1px 5px; border-radius: 4px; }
+
+.tip { position: fixed; z-index: 10; pointer-events: none; background: var(--surface); color: var(--ink); border: 1px solid var(--ring); border-radius: 9px; padding: 8px 11px; font-size: 12.5px; line-height: 1.5; box-shadow: 0 6px 22px rgba(0, 0, 0, .14); max-width: 340px; }
+.tip b { font-weight: 650; }
+.tip .tip-k { color: var(--ink-2); }
+.tip div + div { margin-top: 1px; }
+@media (max-width: 640px) { .app { padding: 20px 14px 40px; } h1 { font-size: 20px; } .scrub { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div id="app" class="app"><p id="boot" class="boot">正在加载回放数据…</p></div>
+<div id="tip" class="tip" hidden></div>
+<script>const INLINE=/*REPLAY_DATA*/null;</script>
+<script>
+(function () {
+  'use strict';
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  const app = document.getElementById('app');
+  const tip = document.getElementById('tip');
+
+  // ---------------------------------------------------------------- 小工具
+  function setAttrs(el, attrs) {
+    for (const k in attrs || {}) {
+      const v = attrs[k];
+      if (v == null || v === false) continue;
+      if (k === 'text') el.textContent = v;
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+  }
+  function add(el, kids) {
+    for (const k of kids.flat(Infinity)) {
+      if (k == null || k === false) continue;
+      el.appendChild(typeof k === 'object' ? k : document.createTextNode(String(k)));
+    }
+    return el;
+  }
+  const h = (tag, attrs, ...kids) => { const el = document.createElement(tag); setAttrs(el, attrs); return add(el, kids); };
+  const s = (tag, attrs, ...kids) => { const el = document.createElementNS(SVGNS, tag); setAttrs(el, attrs); return add(el, kids); };
+  const T = iso => (iso ? Date.parse(iso) : null);
+  const p2 = n => String(n).padStart(2, '0');
+  const HOUR = 3600e3, DAY = 24 * HOUR;
+  function fmt(ms, date) {
+    const d = new Date(ms), hm = p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes());
+    return date === false ? hm : p2(d.getUTCMonth() + 1) + '-' + p2(d.getUTCDate()) + ' ' + hm;
+  }
+  const day = ms => { const d = new Date(ms); return p2(d.getUTCMonth() + 1) + '-' + p2(d.getUTCDate()); };
+  const num = (v, d) => (v == null ? '–' : Number(v).toFixed(d == null ? 1 : d));
+  const int = v => Number(v || 0).toLocaleString('en-US');
+  const hrs = v => (v == null ? '–' : num(v) + ' 小时');
+
+  const PHASE = {
+    'open': ['已立案', '已立案'], 'observing|auto': ['已自动下发，验证中', '验证中'], 'done|auto': ['Agent 自动修复，验证通过', '自动修复'],
+    'ticketed|field': ['已派单给专业团队', '已派单'], 'done|field': ['专业团队处理后恢复', '现场修复'],
+    'ticketed|human': ['已转人工', '转人工'], 'done|human': ['人工处理后恢复', '人工修复'],
+    'pending|auto': ['等待批准或推迟执行', '待执行'], 'merged': ['并入同根因的事件', '并案'],
+    'skipped': ['根因已处置，不重复操作', '已处置'], 'nofault': ['判为无需处置', '无需处置'], 'done': ['已关闭', '已关闭'],
+  };
+  const phaseText = (st, short) => {
+    if (!st) return '';
+    const v = PHASE[st.phase + '|' + st.channel] || PHASE[st.phase] || [st.phase, st.phase];
+    return v[short ? 1 : 0] + (st.rolled_back && !short ? '（自动处置无效，已回滚）' : '');
+  };
+  const EVENT = {
+    detected: '立案', diagnosed: '诊断', planned: '方案', executed: '执行', execute_failed: '执行失败', gate_reject: '安全门拒绝',
+    gate_needs_approval: '安全门要求批准', gate_defer: '安全门推迟', pending_approval: '等待批准', approved: '人工批准',
+    escalated: '转人工', verify_resolved: '验证通过', verify_improved: '验证：有改善', verify_inconclusive: '验证：数据不足',
+    verify_no_effect: '验证：无效', verify_regressed: '验证：变差', rolled_back: '回滚', rollback_failed: '回滚失败',
+    merged: '并案', skipped: '跳过', closed: '关闭', still_degraded: '仍未恢复',
+  };
+  const RESOLVED = { auto: 'Agent 自动修复', field: '派单，现场修复', human: '转人工后修复', redispatch: '转人工后改派，现场修复' };
+  const RES_CH = { auto: 'auto', field: 'field', human: 'human', redispatch: 'human' };
+  const DECISION = { approve: '放行', reject: '拒绝', defer: '推迟', needs_approval: '需人工批准' };
+  const TICKET = { open: '处理中', work_done: '反馈已处理', returned: '被退回', closed: '已关闭' };
+  const STAGE = { diagnose: '诊断', plan: '决策' };
+  const TAG = { unseen: '没见过的类型', overlap: '故障叠加', stale_alarm: '带无关的旧告警', coincident_change: '带无关的变更' };
+
+  // ---------------------------------------------------------------- 状态
+  let RUNS = [];
+  const S = { run: 0, ti: 0, caseId: null, truth: true, playing: false, kpiTable: false };
+  let timer = null, refs = {};
+  const run = () => RUNS[S.run];
+  const now = () => run().times[S.ti];
+
+  function prep(r) {
+    r.times = r.cycles.map(c => T(c.time_utc));
+    r.t0 = T(r.meta.loop_start_utc); r.t1 = T(r.meta.end_utc);
+    r.caseById = {}; r.siteById = {}; r.faultById = {};
+    r.sites.forEach(x => { r.siteById[x.id] = x; });
+    r.cases.forEach(c => {
+      r.caseById[c.case_id] = c; c._open = T(c.opened_at);
+      c.timeline.forEach(x => { x._t = T(x.t); }); c.events.forEach(e => { e._t = T(e.time_utc); });
+    });
+    r.faults.forEach(f => { r.faultById[f.fault_id] = f; f._start = T(f.start_utc); f._det = T(f.detected_utc); f._res = T(f.resolved_utc); });
+    return r;
+  }
+  function statusAt(c, t) { let st = null; for (const x of c.timeline) { if (x._t <= t) st = x; else break; } return st; }
+  function pickCase(r) {
+    const fin = c => c.timeline[c.timeline.length - 1] || {};
+    const good = r.cases.find(c => fin(c).phase === 'done' && fin(c).channel === 'auto' && c.truth && c.truth.correct && c.series);
+    return (good || r.cases.find(c => c.series) || r.cases[0] || {}).case_id || null;
+  }
+  const sameWorld = () => RUNS.length === 2 && RUNS[0].faults.length === RUNS[1].faults.length &&
+    RUNS[0].faults.every((f, i) => f.fault_id === RUNS[1].faults[i].fault_id && f.type === RUNS[1].faults[i].type);
+
+  // ---------------------------------------------------------------- 图形符号
+  function marker(st, r) {
+    const ch = (st && st.channel) || 'none', done = st && st.phase === 'done';
+    const g = s('g', { class: 'mk ch-' + ch + (done ? ' is-done' : '') + (st && st.phase === 'pending' ? ' is-pending' : '') });
+    if (ch === 'field') g.appendChild(s('rect', { class: 'mk-s', x: -r * .88, y: -r * .88, width: r * 1.76, height: r * 1.76, rx: 1.6 }));
+    else if (ch === 'human') g.appendChild(s('path', { class: 'mk-s', d: `M0 ${-r * 1.22}L${r * 1.22} 0L0 ${r * 1.22}L${-r * 1.22} 0Z` }));
+    else g.appendChild(s('circle', { class: 'mk-s', r }));
+    if (done) g.appendChild(s('path', { class: 'mk-check', d: `M${-r * .44} ${r * .04}L${-r * .1} ${r * .38}L${r * .46} ${-r * .32}` }));
+    else if (st && st.phase === 'observing') g.appendChild(s('circle', { class: 'mk-core', r: r * .34 }));
+    return g;
+  }
+  const icon = (st, size) => s('svg', { viewBox: '-10 -10 20 20', width: size || 18, height: size || 18, 'aria-hidden': 'true' }, marker(st, 6.2));
+
+  function showTip(ev, rows) {
+    tip.replaceChildren(...rows.map(r => (typeof r === 'string' ? h('div', { text: r }) : r)));
+    tip.hidden = false;
+    const pad = 14, w = tip.offsetWidth, hh = tip.offsetHeight;
+    let x = ev.clientX + pad, y = ev.clientY + pad;
+    if (x + w > window.innerWidth - 8) x = ev.clientX - w - pad;
+    if (y + hh > window.innerHeight - 8) y = ev.clientY - hh - pad;
+    tip.style.left = Math.max(8, x) + 'px'; tip.style.top = Math.max(8, y) + 'px';
+  }
+  const hideTip = () => { tip.hidden = true; };
+  const kv = (k, v) => h('div', null, h('span', { class: 'tip-k', text: k + '　' }), h('b', { text: v }));
+
+  // ---------------------------------------------------------------- 骨架
+  function build() {
+    const m = RUNS[0].meta, ch = m.challenges || {}, two = RUNS.length > 1;
+    document.getElementById('boot').remove();
+    const facts = [
+      ['仿真网络', `${m.n_sites} 站 / ${int(m.n_cells)} 小区`],
+      ['闭环运行', `${num(m.hours, 0)} 小时，每 ${num(m.cycle_hours, 0)} 小时一轮`],
+      ['注入故障', `${RUNS[0].faults.length} 个`],
+    ];
+    if (ch.unseen) facts.push(['Agent 没见过的类型', ch.unseen + ' 个']);
+    if (ch.overlap) facts.push(['叠加在一起的故障', ch.overlap + ' 个']);
+    if (ch.stale_alarm) facts.push(['带无关旧告警', ch.stale_alarm + ' 个']);
+    if (ch.coincident_change) facts.push(['带无关变更', ch.coincident_change + ' 个']);
+    if (m.perturbation) facts.push(['观测扰动', m.perturbation]);
+    add(app, [
+      h('header', null,
+        h('p', { class: 'eyebrow', text: 'ADN · L4 CLOSED LOOP · REPLAY' }),
+        h('h1', { text: document.title }),
+        h('p', { class: 'lede' }, '这是一次仿真闭环运行的完整记录。每一轮，系统检测 KPI 劣化并立案，诊断根因，给出处置方案；',
+          h('b', { text: '安全门逐条审核后才下发或派单' }), '，随后验证效果，无效就回滚并转人工。故障真值只用于对照，系统运行时看不到。'),
+        h('ul', { class: 'facts' }, facts.map(([k, v]) => h('li', null, k + ' ', h('b', { text: v }))))),
+      h('div', { class: 'bar' },
+        two && (refs.seg = h('div', { class: 'seg', role: 'group', 'aria-label': '选择要回放的运行' },
+          RUNS.map((r, i) => h('button', { type: 'button', text: r.meta.label, onclick: () => setRun(i) })))),
+        h('label', { class: 'switch' }, refs.truth = h('input', { type: 'checkbox', checked: true, onchange: e => { S.truth = e.target.checked; render(); } }),
+          '显示故障真值'),
+        refs.sys = h('span', { class: 'kv' })),
+      refs.tiles = h('div', { class: 'tiles' }),
+
+      h('section', { class: 'sec' },
+        h('div', { class: 'sec-h' }, h('span', { class: 'sec-n', text: '01' }), h('h2', { text: '按时间回放' }),
+          h('p', { class: 'sec-note', text: '拖动时间轴或点播放。时间轴上的小方块是这一轮新立案的事件数；地图上每个符号是一个事件，位置在根因站点。时间为 UTC，网络本地时间是 UTC+8。' })),
+        h('div', { class: 'card scrub' },
+          h('div', { class: 'ctl' },
+            h('button', { type: 'button', title: '上一轮', 'aria-label': '上一轮', onclick: () => setTime(S.ti - 1) },
+              s('svg', { viewBox: '0 0 14 14' }, s('path', { d: 'M3 2h1.6v10H3zM12 2v10L5.4 7z' }))),
+            refs.play = h('button', { type: 'button', class: 'play', onclick: togglePlay }),
+            h('button', { type: 'button', title: '下一轮', 'aria-label': '下一轮', onclick: () => setTime(S.ti + 1) },
+              s('svg', { viewBox: '0 0 14 14' }, s('path', { d: 'M9.4 2H11v10H9.4zM2 2v10l6.6-5z' })))),
+          h('div', { class: 'track' }, refs.act = s('svg', { 'aria-hidden': 'true' }),
+            refs.range = h('input', { type: 'range', min: 0, step: 1, 'aria-label': '回放时刻', oninput: e => setTime(+e.target.value) })),
+          h('div', { class: 'now' }, refs.nowT = h('span', { class: 'now-t' }), refs.nowX = h('span', { class: 'now-x' }))),
+        h('div', { class: 'stage' },
+          h('div', { class: 'card map' }, refs.map = s('svg', { role: 'img', 'aria-label': '站点地图和事件状态' }), refs.legend = h('ul', { class: 'legend' })),
+          h('div', { class: 'card list' }, refs.listH = h('div', { class: 'list-h' }), refs.rows = h('ul', { class: 'rows' })))),
+
+      h('section', { class: 'sec' },
+        h('div', { class: 'sec-h' }, h('span', { class: 'sec-n', text: '02' }), h('h2', { text: '事件详情' }),
+          h('p', { class: 'sec-note', text: '在地图或列表里点一个事件，查看它的证据、方案、安全门审核和 KPI 曲线。' })),
+        refs.detail = h('div', { class: 'card detail' })),
+
+      h('section', { class: 'sec' },
+        h('div', { class: 'sec-h' }, h('span', { class: 'sec-n', text: '03' }), h('h2', { text: '每个故障从发生到恢复' }),
+          h('p', { class: 'sec-note', text: '虚线是故障已经发生但还没被发现的时间，色条是发现之后到恢复的时间，颜色表示最后是谁修好的。' })),
+        h('div', { class: 'card life' }, refs.lifeLegend = h('ul', { class: 'legend' }), refs.life = s('svg', { role: 'img', 'aria-label': '每个故障的发现和恢复时间，数据见下方表格' }))),
+
+      h('section', { class: 'sec' },
+        h('div', { class: 'sec-h' }, h('span', { class: 'sec-n', text: '04' }), h('h2', { text: '逐个故障对照表' }),
+          h('p', { class: 'sec-note', text: '上图的数据。点一行可以跳到对应的事件。' })),
+        h('div', { class: 'card tablecard' }, refs.table = h('div', { class: 'tbl-wrap' }))),
+
+      h('footer', { class: 'foot' },
+        h('p', { text: '数据全部来自仿真网络，不是现网数据。故障、告警、变更日志和现场处理都是仿真器生成的；诊断、方案和安全门审核是系统在这次运行里的真实输出。' }),
+        h('p', null, '这个页面由 ', h('code', { text: 'adn-agent loop … --out <目录>' }), ' 的运行记录生成：', h('code', { text: 'adn-agent replay --run <目录> --out <输出目录>' }), '。')),
+    ]);
+    refs.range.max = RUNS[0].times.length - 1;
+    window.addEventListener('resize', debounce(render, 150));
+    window.addEventListener('scroll', hideTip, true);
+  }
+  function debounce(fn, ms) { let t; return () => { clearTimeout(t); t = setTimeout(fn, ms); }; }
+
+  // ---------------------------------------------------------------- 交互
+  function setRun(i) {
+    if (i === S.run) return;
+    const cur = run().caseById[S.caseId], fid = cur && cur.truth && cur.truth.fault_id;
+    S.run = i; S.ti = Math.min(S.ti, run().times.length - 1);
+    const f = fid && run().faultById[fid];
+    S.caseId = (f && f.case_id) || pickCase(run());
+    render();
+  }
+  function setTime(i) {
+    const n = run().times.length;
+    S.ti = Math.max(0, Math.min(n - 1, i));
+    if (S.ti === n - 1 && S.playing) togglePlay();
+    renderTime();
+  }
+  function togglePlay() {
+    S.playing = !S.playing;
+    clearInterval(timer);
+    if (S.playing) {
+      if (S.ti >= run().times.length - 1) S.ti = 0;
+      renderTime();
+      timer = setInterval(() => setTime(S.ti + 1), 1300);
+    }
+    renderPlay();
+  }
+  function selectCase(id, scroll) {
+    if (!id) return;
+    S.caseId = id;
+    const c = run().caseById[id];
+    if (c && c._open > now()) S.ti = run().times.findIndex(t => t >= c._open);
+    render();
+    if (scroll) refs.detail.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }
+
+  // ---------------------------------------------------------------- 渲染
+  function render() { renderHead(); renderTiles(); renderLegends(); renderTable(); renderDetail(); renderTime(); }
+  function renderTime() { renderPlay(); renderScrub(); renderMap(); renderList(); renderLife(); updateCursors(); }
+
+  function renderHead() {
+    const m = run().meta, u = run().summary.llm_usage || {};
+    if (refs.seg) [...refs.seg.children].forEach((b, i) => b.setAttribute('aria-pressed', String(i === S.run)));
+    const sys = m.diagnoser === 'rules' ? '诊断和方案：规则 + 模板，不用模型'
+      : `诊断和方案：${m.model || '模型'}（${m.mode === 'autonomous' ? '自主式' : '引导式'}调查）`;
+    const use = u.llm_calls ? `；模型调用 ${int(u.llm_calls)} 次，输入 ${int(u.prompt_tokens)} token（缓存命中 ${int(u.cached_tokens)}），输出 ${int(u.completion_tokens)} token` : '';
+    refs.sys.textContent = sys + (m.autonomy === 'approval' ? '；写操作等人工批准（L3）' : '；安全门通过即自动下发（L4）') + use;
+  }
+
+  function renderTiles() {
+    const a = run().summary, other = RUNS.length > 1 ? RUNS[1 - S.run] : null, b = other && other.summary;
+    const real = x => x.n_faults - x.no_service_impact;
+    const defs = [
+      ['影响业务的故障', x => real(x), null, x => `发现 ${x.detected} 个`],
+      ['根因判对', x => x.diagnosed_correctly, x => real(x)],
+      ['Agent 自动修复', x => x.auto_resolved, x => x.auto_fixable],
+      ['派单后现场修复', x => x.physical_ticket_ok, x => x.physical],
+      ['转人工后才修复', x => x.resolved_by_human],
+      ['结束时还没恢复', x => x.unresolved],
+      ['平均发现用时', x => num(x.mean_mttd_h), null, null, '小时'],
+      ['平均恢复用时', x => num(x.mean_mttr_h), null, null, '小时'],
+      ['回滚 / 误操作', x => `${x.rollbacks} / ${x.stray_writes}`],
+    ];
+    refs.tiles.replaceChildren(...defs.map(([label, val, of, sub, unit]) => {
+      const txt = x => val(x) + (of ? ' / ' + of(x) : '') + (unit ? ' h' : '');   // 对比行很窄，时间单位用 h
+      return h('div', { class: 'tile' }, h('p', { class: 'tile-l', text: label }),
+        h('p', { class: 'tile-v' }, String(val(a)), of && h('small', { text: '/ ' + of(a) }), unit && h('small', { text: unit })),
+        h('p', { class: 'tile-c', text: b ? `${other.meta.label}：${txt(b)}` : (sub ? sub(a) : '\u00a0') }));
+    }));
+  }
+
+  function renderPlay() {
+    refs.play.replaceChildren(s('svg', { viewBox: '0 0 14 14' }, s('path', { d: S.playing ? 'M3 2h3v10H3zM8 2h3v10H8z' : 'M3.5 1.8v10.4L12 7z' })));
+    refs.play.title = S.playing ? '暂停' : '播放';
+    refs.play.setAttribute('aria-label', refs.play.title);
+  }
+
+  function renderScrub() {
+    const r = run(), n = r.times.length, W = Math.max(240, refs.act.clientWidth || 600), H = 40;
+    refs.range.max = n - 1; refs.range.value = S.ti;
+    refs.act.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    const pad = 8, x = i => pad + (W - 2 * pad) * (n > 1 ? i / (n - 1) : 0);
+    const kids = [];
+    let lastLabel = -1e9;
+    r.times.forEach((t, i) => {
+      if (new Date(t).getUTCHours() === 0) {
+        kids.push(s('line', { class: 'tick-g', x1: x(i), x2: x(i), y1: 12, y2: H }));
+        if (x(i) - lastLabel > 44 && x(i) < W - 30) { kids.push(s('text', { class: 'tick-l', x: x(i) + 3, y: 10, text: day(t) })); lastLabel = x(i); }
+      }
+      const k = r.cycles[i].opened.length;
+      for (let j = 0; j < Math.min(k, 6); j++) kids.push(s('rect', { class: 'act-bar' + (i <= S.ti ? ' on' : ''), x: x(i) - 3, y: H - 5 - j * 5, width: 6, height: 3.6, rx: 1 }));
+    });
+    refs.act.replaceChildren(...kids);
+    const c = r.cycles[S.ti], bits = [];
+    if (c.opened.length) bits.push('新立案 ' + c.opened.join('、'));
+    if (c.verified.length) bits.push('验证 ' + c.verified.join('、'));
+    if (c.closed.length) bits.push('关闭 ' + c.closed.join('、'));
+    refs.nowT.textContent = `${fmt(r.times[S.ti])} UTC`;
+    refs.nowX.textContent = `第 ${S.ti + 1} / ${n} 轮　` + (bits.length ? '本轮：' + bits.join('；') : '本轮没有新的事件');
+  }
+
+  function renderLegends() {
+    const li = (node, text) => h('li', null, node, text);
+    const items = [
+      li(icon({ channel: 'auto', phase: 'observing' }), 'Agent 自动处置'),
+      li(icon({ channel: 'field', phase: 'ticketed' }), '派单给专业团队'),
+      li(icon({ channel: 'human', phase: 'ticketed' }), '转人工'),
+      li(icon({ channel: 'auto', phase: 'done' }), '实心带勾：已恢复'),
+    ];
+    if (S.truth) {
+      items.push(li(s('svg', { viewBox: '-10 -10 20 20' }, s('circle', { class: 'truth miss', r: 7 })), '故障在发生，还没立案'));
+      items.push(li(s('svg', { viewBox: '-10 -10 20 20' }, s('circle', { class: 'truth', r: 7 })), '故障在发生，已立案'));
+    }
+    refs.legend.replaceChildren(...items);
+    const sw = cls => s('svg', { class: 'sw', viewBox: '0 0 22 10' }, s('rect', { class: cls, x: 0, y: 1, width: 22, height: 8, rx: 3 }));
+    refs.lifeLegend.replaceChildren(
+      li(s('svg', { class: 'sw', viewBox: '0 0 22 10' }, s('line', { class: 'l-lat', x1: 1, x2: 21, y1: 5, y2: 5 })), '已发生，还没发现'),
+      li(sw('l-seg ch-auto'), 'Agent 自动修复'), li(sw('l-seg ch-field'), '派单，现场修复'), li(sw('l-seg ch-human'), '转人工后修复'),
+      li(sw('l-seg open'), '到结束还没恢复'),
+      li(s('svg', { viewBox: '-10 -10 20 20' }, s('circle', { class: 'l-seg l-cap ch-none', r: 5 })), '圆点：恢复的时刻'));
+  }
+
+  // ---- 地图
+  function renderMap() {
+    const r = run(), t = now(), W = 640, pad = 22;
+    const xs = r.sites.map(x => x.x), ys = r.sites.map(x => x.y);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const k = (W - 2 * pad) / Math.max(1e-6, x1 - x0), H = Math.round((y1 - y0) * k + 2 * pad);
+    const X = v => pad + (v - x0) * k, Y = v => H - pad - (v - y0) * k;
+    refs.map.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    const kids = [s('rect', { class: 'map-plane', x: 0, y: 0, width: W, height: H, rx: 8 })];
+    const stepKm = (x1 - x0) > 12 ? 4 : 2;
+    for (let g = Math.ceil(x0 / stepKm) * stepKm; g <= x1; g += stepKm) kids.push(s('line', { class: 'grid-l', x1: X(g), x2: X(g), y1: 0, y2: H }));
+    for (let g = Math.ceil(y0 / stepKm) * stepKm; g <= y1; g += stepKm) kids.push(s('line', { class: 'grid-l', x1: 0, x2: W, y1: Y(g), y2: Y(g) }));
+
+    const sel = r.caseById[S.caseId], selSt = sel && statusAt(sel, t), hit = new Set(selSt ? sel.sites : []);
+    if (selSt && r.siteById[sel.root_site]) {
+      const a = r.siteById[sel.root_site];
+      sel.sites.forEach(id => { const b = r.siteById[id]; if (b && id !== sel.root_site) kids.push(s('line', { class: 'link', x1: X(a.x), y1: Y(a.y), x2: X(b.x), y2: Y(b.y) })); });
+    }
+    r.sites.forEach(x => {
+      const c = s('circle', { class: 'site' + (hit.has(x.id) ? ' hit' : ''), cx: X(x.x), cy: Y(x.y), r: hit.has(x.id) ? 3.4 : 2.3 });
+      c.addEventListener('pointermove', ev => showTip(ev, [h('div', null, h('b', { text: x.id })), `${x.vendor} · ${x.rats.join(' / ')}`]));
+      c.addEventListener('pointerleave', hideTip);
+      kids.push(c);
+    });
+    if (S.truth) {
+      r.faults.forEach(f => {
+        const st = r.siteById[f.site];
+        if (!st || f._start > t || (f._res != null && f._res <= t)) return;
+        const miss = f._det == null || f._det > t;
+        const g = s('g', { transform: `translate(${X(st.x)} ${Y(st.y)})` }, s('circle', { class: 'truth' + (miss ? ' miss' : ''), r: 13 }));
+        if (miss) add(g, [s('circle', { class: 'truth-b', cx: 10.5, cy: -10.5, r: 5.5 }), s('text', { class: 'truth-bt', x: 10.5, y: -7.4, 'text-anchor': 'middle', text: '!' })]);
+        kids.push(g);
+      });
+    }
+    // 每个站点只画一个符号：优先画还在处理的、最新的事件
+    const rank = st => ({ observing: 5, pending: 4, ticketed: 3, open: 2, done: 1 })[st.phase] || 0;
+    const bySite = {};
+    r.cases.forEach(c => {
+      const st = statusAt(c, t);
+      if (!st || !rank(st) || !r.siteById[c.root_site]) return;
+      (bySite[c.root_site] = bySite[c.root_site] || []).push({ c, st });
+    });
+    Object.keys(bySite).forEach(id => {
+      const arr = bySite[id].sort((a, b) => rank(b.st) - rank(a.st) || b.c._open - a.c._open);
+      const top = arr.find(a => a.c.case_id === S.caseId) || arr[0], site = r.siteById[id];
+      const g = s('g', { transform: `translate(${X(site.x)} ${Y(site.y)})`, role: 'button', tabindex: 0,
+        'aria-label': `${top.c.case_id} ${top.c.diagnosis.name} ${phaseText(top.st)}` });
+      if (top.c.case_id === S.caseId) g.appendChild(s('circle', { class: 'mk-sel', r: 12.5 }));
+      g.appendChild(marker(top.st, 6.6));
+      if (arr.length > 1) g.appendChild(s('text', { class: 'mk-n', x: 9, y: 11, text: arr.length }));
+      const hitc = s('circle', { class: 'mk-hit', r: 14 });
+      hitc.addEventListener('pointermove', ev => showTip(ev, arr.map(a => h('div', null, h('b', { text: a.c.case_id + ' ' + a.c.diagnosis.name }), '　' + phaseText(a.st, true)))));
+      hitc.addEventListener('pointerleave', hideTip);
+      g.appendChild(hitc);
+      const go = () => { hideTip(); const i = arr.findIndex(a => a.c.case_id === S.caseId); selectCase(arr[(i + 1) % arr.length].c.case_id); };
+      g.addEventListener('click', go);
+      g.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } });
+      kids.push(g);
+    });
+    kids.push(s('line', { class: 'scale-l', x1: W - pad - stepKm * k, x2: W - pad, y1: H - 9, y2: H - 9 }));
+    kids.push(s('text', { class: 'scale-t', x: W - pad - stepKm * k - 5, y: H - 5.5, 'text-anchor': 'end', text: stepKm + ' km' }));
+    refs.map.replaceChildren(...kids);
+  }
+
+  // ---- 事件列表
+  function truthNode(c) {
+    if (!S.truth) return null;
+    if (!c.truth) return h('span', { text: '没有对应的注入故障' });
+    return c.truth.correct ? h('span', { class: 'ok', text: '判对' }) : h('span', { class: 'bad', text: '实为' + c.truth.title });
+  }
+  function renderList() {
+    const r = run(), t = now();
+    const open = r.cases.filter(c => c._open <= t).sort((a, b) => b._open - a._open || (a.case_id < b.case_id ? 1 : -1));
+    const live = open.filter(c => ['observing', 'ticketed', 'pending', 'open'].includes((statusAt(c, t) || {}).phase)).length;
+    refs.listH.replaceChildren(h('b', { text: `事件 ${open.length} 个` }), h('span', { text: `其中 ${live} 个还在处理` }));
+    if (!open.length) { refs.rows.replaceChildren(h('li', null, h('p', { class: 'empty', text: '这个时刻还没有立案的事件。' }))); return; }
+    refs.rows.replaceChildren(...open.map(c => {
+      const st = statusAt(c, t), dim = ['merged', 'skipped', 'nofault'].includes(st.phase);
+      return h('li', null, h('button', { type: 'button', class: 'row' + (dim ? ' dim' : ''), 'aria-current': String(c.case_id === S.caseId), onclick: () => selectCase(c.case_id) },
+        icon(st, 20),
+        h('span', { class: 'row-a' },
+          h('span', { class: 'row-t', text: `${c.diagnosis.name}` }), h('br'),
+          h('span', { class: 'row-s' }, h('span', { class: 'mono', text: c.case_id }), ` · ${c.diagnosis.cell || c.top_cell} · 置信度 ${num(c.diagnosis.confidence, 2)}`)),
+        h('span', { class: 'row-r' }, phaseText(st, true), h('br'), truthNode(c) || fmt(c._open))));
+    }));
+  }
+
+  // ---- 事件详情
+  function fmtKpi(r, k, v) { return v == null ? '–' : r.percent_kpis.includes(k) ? (v * 100).toFixed(2) + '%' : String(+Number(v).toFixed(2)); }
+  function renderDetail() {
+    const r = run(), c = r.caseById[S.caseId];
+    refs.cursors = []; refs.evs = [];
+    if (!c) { refs.detail.replaceChildren(h('p', { class: 'empty', text: '没有可以显示的事件。' })); return; }
+    const d = c.diagnosis, fin = c.timeline[c.timeline.length - 1], u = c.usage || {};
+    const left = [], right = [];
+    let charts = null;
+
+    left.push(h('div', { class: 'blk' }, h('h3', { text: '诊断' }),
+      h('p', { class: 'kv' }, '根因小区 ', h('b', { class: 'mono', text: d.cell || '-' }), '　置信度 ', h('b', { text: num(d.confidence, 2) }),
+        '　来源 ', h('b', { text: d.source === 'rules' ? '规则' : '模型' })),
+      h('p', { text: d.summary }),
+      d.evidence.length ? h('ul', null, d.evidence.map(e => h('li', { text: e }))) : null));
+
+    if (S.truth) {
+      left.push(h('div', { class: 'blk' }, h('h3', { text: '对照真值（系统运行时看不到）' }),
+        h('div', { class: 'truthbox' }, c.truth
+          ? [h('p', null, c.truth.correct ? h('span', { class: 'ok', text: '诊断正确' }) : h('span', { class: 'bad', text: '诊断不对' }),
+              `　真实故障 ${c.truth.fault_id}：${c.truth.title}，根因小区 `, h('span', { class: 'mono', text: c.truth.cell_id })),
+            (r.faultById[c.truth.fault_id] || {}).tag_names && r.faultById[c.truth.fault_id].tag_names.length
+              ? h('p', { class: 'kv', text: '这个故障的难点：' + r.faultById[c.truth.fault_id].tag_names.join('、') }) : null]
+          : h('p', { text: '这个事件涉及的小区上没有注入故障。' }))));
+    }
+
+    const acts = c.verdicts.map(v => h('div', { class: 'act' },
+      h('div', { class: 'act-top' },
+        h('span', { class: 'act-name', text: v.kind === 'create_ticket' ? `派单给${v.team_name || v.team || ''}团队` : v.action }),
+        h('span', { class: 'dec ' + v.decision, text: '安全门' + (DECISION[v.decision] || v.decision) })),
+      v.kind === 'create_ticket' && v.summary ? h('p', { class: 'act-why', text: v.summary }) : null,
+      v.decision !== 'approve' ? h('p', { class: 'act-why', text: '原因：' + v.reason }) : null,
+      v.checks && v.checks.length ? h('details', null, h('summary', { text: `${v.checks.length} 项检查，${v.checks.filter(x => !x.ok).length} 项没过` }),
+        h('ul', { class: 'checks' }, v.checks.map(x => h('li', { class: x.ok ? '' : 'no', text: x.name + (x.detail ? '：' + x.detail : '') })))) : null));
+    left.push(h('div', { class: 'blk' }, h('h3', { text: '处置方案和安全门审核' }),
+      c.plan && c.plan.rationale ? h('p', { text: c.plan.rationale }) : null,
+      c.plan && c.plan.revisions && c.plan.revisions.length ? h('p', { class: 'kv', text: `方案在提交时被安全门预检打回 ${c.plan.revisions.length} 次，修改后才提交。` }) : null,
+      acts.length ? acts : h('p', { class: 'kv', text: c.merged_into ? `和 ${c.merged_into} 是同一个根因，并案处理，没有单独的方案。` : '没有需要执行的动作。' })));
+
+    if (c.tickets.length) {
+      left.push(h('div', { class: 'blk' }, h('h3', { text: '工单' }), h('ul', null, c.tickets.map(k =>
+        h('li', null, h('span', { class: 'mono', text: k.ticket_id }), ` ${k.team_name} · ${TICKET[k.status] || k.status}` + (k.feedback ? `：${k.feedback}` : ''))))));
+    }
+    if (c.steps && c.steps.length) {
+      const rounds = new Set(c.steps.map(x => x.stage + x.round)).size;
+      left.push(h('div', { class: 'blk' }, h('h3', { text: '模型的调查过程' }),
+        h('details', null,
+          h('summary', { text: `${rounds} 轮，调用工具 ${c.steps.length} 次，用时 ${num(u.seconds, 0)} 秒，输入 ${int(u.prompt_tokens)} token，输出 ${int(u.completion_tokens)} token` }),
+          h('ol', { class: 'steps' }, c.steps.map(x => h('li', null,
+            h('span', { class: 'st-r', text: `${STAGE[x.stage] || x.stage} ${x.round}` }),
+            h('span', null, h('span', { class: 'st-c mono', text: `${x.tool} ${x.args}` }), h('br'), h('span', { class: 'st-o', text: '→ ' + (x.result || '（空）') }))))))));
+    }
+
+    if (c.series) {
+      const kpis = Object.keys(c.series.kpis);
+      const body = h('div');
+      right.push(h('div', { class: 'blk' },
+        h('div', { class: 'chart-h' }, h('h3', null, 'KPI 曲线　', h('span', { class: 'mono', text: c.series.cell_id }), '　按小时'),
+          h('button', { type: 'button', class: 'link-b', text: S.kpiTable ? '看图' : '看数据表', onclick: () => { S.kpiTable = !S.kpiTable; renderDetail(); updateCursors(); } })),
+        body));
+      if (S.kpiTable) {
+        body.appendChild(h('div', { class: 'tbl-wrap' }, h('table', null,
+          h('thead', null, h('tr', null, h('th', { text: '时间（UTC）' }), kpis.map(k => h('th', { class: 'n', text: r.kpi_titles[k] || k })))),
+          h('tbody', null, c.series.t.map((t, i) => h('tr', null, h('td', { class: 'mono', text: fmt(T(t)) }),
+            kpis.map(k => h('td', { class: 'n', text: fmtKpi(r, k, c.series.kpis[k][i]) }))))))));
+      } else charts = () => kpis.forEach(k => body.appendChild(kpiChart(r, c, k, Math.max(280, body.clientWidth))));
+    }
+    right.push(h('div', { class: 'blk' }, h('h3', { text: '处置记录' }), h('ol', { class: 'evlog' }, c.events.map(e => {
+      const li = h('li', null, h('span', { class: 'ev-t mono', text: fmt(e._t) }),
+        h('span', null, h('span', { class: 'ev-n', text: EVENT[e.event] || e.event }), e.detail ? h('span', { class: 'ev-d', text: '　' + e.detail }) : null));
+      refs.evs.push({ el: li, t: e._t });
+      return li;
+    }))));
+
+    refs.detail.replaceChildren(
+      h('div', { class: 'd-head' },
+        h('span', { class: 'd-id mono', text: c.case_id }), h('h3', { class: 'd-title', text: d.name }),
+        h('span', { class: 'chip' }, icon(fin, 16), phaseText(fin)),
+        h('span', { class: 'chip plain', text: `${c.rat} · ${c.n_cells} 个小区劣化 · ${fmt(c._open)} 立案` })),
+      h('div', { class: 'd-grid' }, h('div', null, left), h('div', null, right)));
+    if (charts) charts();
+  }
+
+  function niceTicks(lo, hi, n) {
+    const span = hi - lo, raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag;
+    const step = (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * mag, out = [];
+    for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) out.push(+v.toFixed(10));
+    return out;
+  }
+  function kpiChart(r, c, k, W) {
+    const H = 138, m = { l: 50, r: 10, t: 26, b: 20 };
+    const ts = c.series.t.map(T), vs = c.series.kpis[k], base = c.baseline[k], pct = r.percent_kpis.includes(k);
+    const ok = vs.filter(v => v != null);
+    let lo = Math.min(...ok, base == null ? Infinity : base), hi = Math.max(...ok, base == null ? -Infinity : base);
+    if (!isFinite(lo)) { lo = 0; hi = 1; }
+    if (hi - lo < 1e-9) { lo -= .5; hi += .5; }
+    const span = hi - lo; lo -= span * .1; hi += span * .1;
+    if (pct) { lo = Math.max(0, lo); hi = Math.min(1, hi + span * .02); }
+    else if (Math.min(...ok) >= 0) lo = Math.max(0, lo);
+    const X = t => m.l + (W - m.l - m.r) * (t - ts[0]) / Math.max(1, ts[ts.length - 1] - ts[0]);
+    const Y = v => H - m.b - (H - m.t - m.b) * (v - lo) / (hi - lo);
+    const f = v => (pct ? (v * 100).toFixed(span < .02 ? 2 : span < .2 ? 1 : 0) + '%' : String(+v.toFixed(span < 2 ? 2 : span < 20 ? 1 : 0)));
+    const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, height: H, role: 'img', 'aria-label': `${r.kpi_titles[k] || k} 曲线，数据见数据表` });
+    niceTicks(lo, hi, 3).forEach(v => add(svg, [s('line', { class: 'k-grid', x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v) }),
+      s('text', { class: 'k-tick', x: m.l - 6, y: Y(v) + 3.5, 'text-anchor': 'end', text: f(v) })]));
+    for (let t = Math.ceil(ts[0] / DAY) * DAY; t <= ts[ts.length - 1]; t += DAY) {
+      add(svg, [s('line', { class: 'k-axis', x1: X(t), x2: X(t), y1: H - m.b, y2: H - m.b + 4 }),
+        s('text', { class: 'k-tick', x: X(t), y: H - 5, 'text-anchor': X(t) < m.l + 16 ? 'start' : 'middle', text: day(t) })]);
+    }
+    svg.appendChild(s('line', { class: 'k-axis', x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b }));
+    // 关键时刻
+    const marks = [];
+    const fault = S.truth && c.truth && r.faultById[c.truth.fault_id];
+    if (fault && fault._start >= ts[0]) marks.push({ t: fault._start, label: '故障发生', cls: ' truth-m' });
+    c.timeline.forEach(x => {
+      const label = x.phase === 'observing' ? '下发' : x.phase === 'ticketed' ? (x.channel === 'human' ? '转人工' : '派单') : x.phase === 'done' ? '恢复' : x.phase === 'open' ? '立案' : null;
+      if (label && x._t >= ts[0] && x._t <= ts[ts.length - 1]) marks.push({ t: x._t, label, cls: '' });
+    });
+    let lastX = -1e9, rowY = 0;
+    marks.sort((a, b) => a.t - b.t).forEach(mk => {
+      const x = X(mk.t);
+      rowY = x - lastX < 46 ? 1 - rowY : 0; lastX = x;
+      add(svg, [s('line', { class: 'k-mark' + mk.cls, x1: x, x2: x, y1: m.t - 2, y2: H - m.b }),
+        s('text', { class: 'k-lab', x: Math.min(x + 3, W - m.r - 2), y: rowY ? 21 : 10, 'text-anchor': x + 50 > W - m.r ? 'end' : 'start', text: mk.label })]);
+    });
+    if (base != null) {
+      svg.appendChild(s('line', { class: 'k-base', x1: m.l, x2: W - m.r, y1: Y(base), y2: Y(base) }));
+    }
+    let dpath = '', pen = false;
+    vs.forEach((v, i) => { if (v == null) { pen = false; return; } dpath += (pen ? 'L' : 'M') + X(ts[i]).toFixed(1) + ' ' + Y(v).toFixed(1); pen = true; });
+    svg.appendChild(s('path', { class: 'k-line', d: dpath }));
+    // 基线的文字画在曲线之后，并带一圈底色描边，压在曲线上也看得清
+    if (base != null) svg.appendChild(s('text', { class: 'k-lab k-halo', x: m.l + 4, y: Y(base) + (Y(base) < m.t + 14 ? 12 : -4), text: '基线 ' + fmtKpi(r, k, base) }));
+    const cur = s('line', { class: 'k-now', y1: m.t - 2, y2: H - m.b });
+    svg.appendChild(cur);
+    refs.cursors.push({ el: cur, x: t => (t >= ts[0] && t <= ts[ts.length - 1] ? X(t) : null) });
+    const cross = s('line', { class: 'k-cross', y1: m.t - 2, y2: H - m.b, visibility: 'hidden' }), dot = s('circle', { class: 'k-dot', r: 4, visibility: 'hidden' });
+    const over = s('rect', { x: m.l, y: 0, width: W - m.l - m.r, height: H, fill: 'transparent' });
+    over.addEventListener('pointermove', ev => {
+      const box = svg.getBoundingClientRect(), px = (ev.clientX - box.left) * (W / box.width);
+      let bi = 0, bd = Infinity;
+      ts.forEach((t, i) => { const dd = Math.abs(X(t) - px); if (dd < bd && vs[i] != null) { bd = dd; bi = i; } });
+      if (vs[bi] == null) return;
+      cross.setAttribute('x1', X(ts[bi])); cross.setAttribute('x2', X(ts[bi])); cross.setAttribute('visibility', 'visible');
+      dot.setAttribute('cx', X(ts[bi])); dot.setAttribute('cy', Y(vs[bi])); dot.setAttribute('visibility', 'visible');
+      showTip(ev, [h('div', null, h('b', { text: fmtKpi(r, k, vs[bi]) }), '　' + (r.kpi_titles[k] || k)), h('div', { class: 'tip-k', text: fmt(ts[bi]) + ' UTC' + (base != null ? '　基线 ' + fmtKpi(r, k, base) : '') })]);
+    });
+    over.addEventListener('pointerleave', () => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); hideTip(); });
+    add(svg, [cross, dot, over]);
+    return h('figure', { class: 'kpi' }, h('figcaption', { text: r.kpi_titles[k] || k }), svg);
+  }
+
+  function updateCursors() {
+    const t = now();
+    (refs.evs || []).forEach(e => e.el.classList.toggle('future', e.t > t));
+    (refs.cursors || []).forEach(c => {
+      const x = c.x(t);
+      c.el.setAttribute('visibility', x == null ? 'hidden' : 'visible');
+      if (x != null) { c.el.setAttribute('x1', x); c.el.setAttribute('x2', x); }
+    });
+  }
+
+  // ---- 故障生命周期
+  function renderLife() {
+    const both = sameWorld(), runs = both ? RUNS : [run()], base = run();
+    const W = Math.max(520, refs.life.clientWidth || 900), narrow = W < 760;
+    const L = narrow ? 150 : 250, R = 58, top = 34, rowH = runs.length > 1 ? 36 : 26, barH = 9;
+    const faults = base.faults.slice().sort((a, b) => a._start - b._start);
+    const H = top + faults.length * rowH + 6, t0 = base.t0, t1 = base.t1;
+    const X = t => L + (W - L - R) * (Math.max(t0, Math.min(t1, t)) - t0) / (t1 - t0);
+    refs.life.setAttribute('viewBox', `0 0 ${W} ${H}`); refs.life.setAttribute('height', H);
+    const kids = [];
+    faults.forEach((f, i) => { if (i % 2) kids.push(s('rect', { class: 'l-row alt', x: 0, y: top + i * rowH, width: W, height: rowH, rx: 4 })); });
+    for (let t = Math.ceil(t0 / DAY) * DAY; t <= t1; t += DAY) {
+      kids.push(s('line', { class: 'l-day', x1: X(t), x2: X(t), y1: top - 6, y2: H }));
+      if (X(t) < W - R - 34) kids.push(s('text', { class: 'k-tick', x: X(t) + 3, y: 10, text: day(t) }));
+    }
+    faults.forEach((f, i) => {
+      const y = top + i * rowH, tags = (f.tags || []).map(x => TAG[x] || x).join(' · ');
+      const two = tags && runs.length > 1, ly = y + (two ? rowH / 2 - 2 : rowH / 2 + 4);
+      kids.push(s('text', { class: 'l-id mono', x: 6, y: ly, text: f.fault_id }));
+      kids.push(s('text', { class: 'l-ty', x: 46, y: ly, text: f.title.length > (narrow ? 8 : 16) ? f.title.slice(0, narrow ? 7 : 15) + '…' : f.title }));
+      if (two) kids.push(s('text', { class: 'l-tag', x: 46, y: y + rowH / 2 + 11, text: narrow && tags.length > 9 ? tags.slice(0, 8) + '…' : tags }));
+      runs.forEach((rn, j) => {
+        const g = rn.faultById[f.fault_id]; if (!g) return;
+        const by = y + (runs.length > 1 ? 6 + j * 14 : (rowH - barH) / 2), cy = by + barH / 2;
+        const end = g._res != null ? g._res : t1, det = g._det;
+        if (runs.length > 1) kids.push(s('text', { class: 'l-run', x: L - 8, y: cy + 3.5, 'text-anchor': 'end', text: rn.meta.label.slice(0, 2) }));
+        if (det == null) kids.push(s('line', { class: 'l-lat miss', x1: X(g._start), x2: X(end), y1: cy, y2: cy }));
+        else {
+          if (X(det) - X(g._start) > 1) kids.push(s('line', { class: 'l-lat', x1: X(g._start) + 1, x2: X(det) - 2, y1: cy, y2: cy }));
+          const cls = 'l-seg ' + (g.resolved_by ? 'ch-' + RES_CH[g.resolved_by] : 'open');
+          if (X(end) - X(det) > 2) kids.push(s('rect', { class: cls, x: X(det), y: by + 1.5, width: X(end) - X(det), height: barH - 3, rx: 3 }));
+          if (g.resolved_by) kids.push(s('circle', { class: cls + ' l-cap', cx: X(end), cy, r: 5 }));
+        }
+        kids.push(s('text', { class: 'l-val' + (g.mttr_h == null ? ' none' : ''), x: W - R + 6, y: cy + 4, text: g.mttr_h == null ? (det == null ? '未发现' : '未恢复') : num(g.mttr_h) + ' h' }));
+        const hit = s('rect', { class: 'l-hit', x: L, y: by - 3, width: W - L, height: barH + 6 });
+        hit.addEventListener('pointermove', ev => showTip(ev, [
+          h('div', null, h('b', { text: `${f.fault_id} ${f.title}` }), RUNS.length > 1 ? '　' + rn.meta.label : ''),
+          kv('发生', fmt(g._start) + ' UTC'), kv('发现', g.mttd_h == null ? '没有立案' : `${num(g.mttd_h)} 小时后`),
+          kv('诊断', g.diagnosis == null ? '–' : (causeName(rn, g) + (g.diagnosed_correctly ? '（对）' : '（不对）'))),
+          kv('恢复', g.resolved_by ? `${RESOLVED[g.resolved_by]}，共 ${num(g.mttr_h)} 小时` : '到运行结束还没恢复')]));
+        hit.addEventListener('pointerleave', hideTip);
+        hit.addEventListener('click', () => { hideTip(); if (g.case_id) { S.run = RUNS.indexOf(rn); selectCase(g.case_id, true); } });
+        kids.push(hit);
+      });
+    });
+    const nx = X(now());
+    kids.push(s('line', { class: 'l-now', x1: nx, x2: nx, y1: top - 8, y2: H }));
+    kids.push(s('text', { class: 'l-nowt', x: nx + (nx > W - R - 70 ? -4 : 4), y: top - 4, 'text-anchor': nx > W - R - 70 ? 'end' : 'start', text: '回放时刻' }));
+    kids.push(s('text', { class: 'k-tick', x: W - R + 6, y: 10, text: '恢复用时' }));
+    refs.life.replaceChildren(...kids);
+  }
+  function causeName(rn, g) { const c = rn.caseById[g.case_id]; return c && c.diagnosis.type === g.diagnosis ? c.diagnosis.name : g.diagnosis; }
+
+  // ---- 对照表
+  function renderTable() {
+    const both = sameWorld(), runs = both ? RUNS : [run()], base = run();
+    const faults = base.faults.slice().sort((a, b) => a._start - b._start);
+    const head1 = h('tr', null, h('th', { rowspan: 2, text: '故障' }), h('th', { rowspan: 2, text: '类型和根因小区' }), h('th', { rowspan: 2, text: '难点' }), h('th', { rowspan: 2, text: '发生（UTC）' }),
+      runs.map(rn => h('th', { colspan: 4, text: rn.meta.label })));
+    const head2 = h('tr', null, runs.map(() => [h('th', { class: 'n', text: '发现用时' }), h('th', { text: '诊断' }), h('th', { text: '恢复方式' }), h('th', { class: 'n', text: '恢复用时' })]));
+    const body = faults.map(f => {
+      const tr = h('tr', { class: 'pick' }, h('td', { class: 'mono', text: f.fault_id }),
+        h('td', null, f.title, h('br'), h('span', { class: 'tagl mono', text: f.cell_id })),
+        h('td', { class: 'tagl', text: (f.tags || []).map(x => TAG[x] || x).join('、') || '–' }), h('td', { class: 'mono', text: fmt(f._start) }),
+        runs.map(rn => {
+          const g = rn.faultById[f.fault_id] || {};
+          return [h('td', { class: 'n', text: g.mttd_h == null ? '未立案' : num(g.mttd_h) + ' h' }),
+            h('td', null, g.diagnosis == null ? '–' : h('span', { class: g.diagnosed_correctly ? 'ok' : 'bad', text: causeName(rn, g) })),
+            h('td', { text: g.resolved_by ? RESOLVED[g.resolved_by] : '未恢复' }), h('td', { class: 'n', text: g.mttr_h == null ? '–' : num(g.mttr_h) + ' h' })];
+        }));
+      tr.addEventListener('click', () => { const g = run().faultById[f.fault_id]; if (g && g.case_id) selectCase(g.case_id, true); });
+      return tr;
+    });
+    refs.table.replaceChildren(h('table', null, h('thead', null, head1, head2), h('tbody', null, body)));
+  }
+
+  // ---------------------------------------------------------------- 启动
+  function boot(data) {
+    RUNS = data.map(prep);
+    S.ti = RUNS[0].times.length - 1; S.caseId = pickCase(RUNS[0]);
+    build(); render();
+  }
+  function fail(msg) { document.getElementById('boot').textContent = msg; }
+  if (INLINE) boot(INLINE);
+  else fetch('replay-data.json').then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(boot)
+    .catch(() => fail('没有读到回放数据 replay-data.json。这个页面要和数据文件放在同一个目录，并通过网页服务打开；或者用 adn-agent replay --single-file 生成单个文件。'));
+})();
+</script>
+</body>
+</html>

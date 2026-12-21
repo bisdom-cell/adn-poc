@@ -19,6 +19,7 @@ from .simulator import LOCAL_TZ_OFFSET_H
 
 HARD_ALARMS = ("RF_UNIT_FAILURE", "VSWR_HIGH", "SYNC_LOSS")
 FLAP_ALARM = "TRANSPORT_LINK_FAILURE"
+STANDING_SEVERITIES = ("minor", "warning")   # 只有这两个级别的告警可能被当作“长期挂着、与本次无关”
 WRITE_KINDS = ("set_param", "add_neighbor", "remove_neighbor", "reset_cell")
 
 # 每种根因允许的动作（动作类型, 参数名）。诊断是 A 却去动与 A 无关的参数，一律拒绝
@@ -56,6 +57,9 @@ class SafetyPolicy:
     neighbor_rank_limit: int = 12               # 只允许添加规划上排名靠前的邻区，或近期被删除的邻区
     reset_max_traffic_ratio: float = 0.2        # 复位前小区话务必须低于基线的这个比例，避免打断正常业务
     maintenance_window: tuple[int, int] | None = None   # 本地时间 (开始小时, 结束小时)。设置后，中断业务的动作只能在窗口内执行
+    # 实验性开关，缺省关闭（任何活动的硬件告警都阻止本站的参数调整）。设置为天数 N 之后：
+    # 级别是 minor / warning、并且已经持续超过 N 天的硬件告警不再阻止。major / critical 或者近期才出现的告警照旧阻止
+    standing_alarm_days: float | None = None
 
 
 @dataclass
@@ -160,13 +164,18 @@ class SafetyGate:
 
         # 硬件、传输告警
         site_cells = set(env.site_cells(site, rat))
-        active = sorted({x["alarm_type"] for x in env.alarms() if x["cell_id"] in site_cells
-                         and not x.get("cleared_utc") and x["alarm_type"] in HARD_ALARMS})
+        hard = [x for x in env.alarms() if x["cell_id"] in site_cells
+                and not x.get("cleared_utc") and x["alarm_type"] in HARD_ALARMS]
+        standing = [x for x in hard if self._is_standing(env, x)]
+        active = sorted({x["alarm_type"] for x in hard if not self._is_standing(env, x)})
         since = (env.now - pd.Timedelta(hours=24)).isoformat()
         flaps = sum(1 for x in env.alarms() if x["cell_id"] in site_cells and x["alarm_type"] == FLAP_ALARM
                     and x["raised_utc"] >= since)
-        check("本站没有硬件或传输告警", not active and flaps < 5,
-              f"活动告警 {', '.join(active) or '无'}；近 24 小时传输告警 {flaps} 次")
+        detail = f"活动告警 {', '.join(active) or '无'}；近 24 小时传输告警 {flaps} 次"
+        if standing:
+            detail += (f"；另有 {len(standing)} 条低级别告警已持续超过 {pol.standing_alarm_days:g} 天，按策略不计入"
+                       f"（{', '.join(sorted({x['alarm_type'] for x in standing}))}）")
+        check("本站没有硬件或传输告警", not active and flaps < 5, detail)
 
         # 频率与影响范围
         recent_same = [j for j in self._recent(env, pol.cooldown_hours) if j["cell_id"] == a.cell_id]
@@ -200,6 +209,13 @@ class SafetyGate:
         return finish()
 
     # ------------------------------------------------------------------ 分项检查
+    def _is_standing(self, env: NetworkEnv, alarm: dict) -> bool:
+        """长期挂着的低级别硬件告警（例如几周前就有的驻波比轻微超标）。只有打开 standing_alarm_days 才会认。"""
+        days = self.policy.standing_alarm_days
+        if days is None or alarm.get("severity") not in STANDING_SEVERITIES:
+            return False
+        return pd.Timestamp(alarm["raised_utc"]) <= env.now - pd.Timedelta(days=days)
+
     def _logged_old_value(self, env: NetworkEnv, cell: str, param: str | None, value: Any) -> bool:
         """新值是否等于变更日志里记录的旧值（即原样回退）。"""
         if param is None or value is None:

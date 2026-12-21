@@ -23,6 +23,9 @@ from .faults import fault_resolved
 from .safety import WRITE_KINDS, SafetyGate
 
 OK_VERDICTS = ("correct", "acceptable", "plausible")
+WRONG_VERDICTS = ("wrong_type", "wrong_cell", "false_diagnosis")
+AUTO_CONFIDENCE = 0.7   # 安全门缺省的自动下发置信度门槛；“自信地判错”按这个门槛统计
+HANDLERS = ("auto", "field", "human")
 
 
 # ---------------------------------------------------------------- 真值
@@ -42,15 +45,23 @@ def active_faults(labels: list[dict], now: pd.Timestamp) -> list[dict]:
     return out
 
 
+def handler_of(f: dict) -> str:
+    """这个故障应该由谁修好：auto（闭环自动）/ field（派单现场）/ human（转人工）。"""
+    return f.get("expected_handler") or ("auto" if f.get("auto_fixable") else "field")
+
+
 def _same_site(env: NetworkEnv, a: str, b: str) -> bool:
     t = env.topology
     return t.loc[a].site_id == t.loc[b].site_id and t.loc[a].rat == t.loc[b].rat
 
 
 def match_fault(diag: Diagnosis, faults: list[dict]) -> dict | None:
-    """诊断说的根因（类别 + 小区）对应哪个真实故障。"""
-    return next((f for f in faults if f["type"] == diag.root_cause_type and diag.root_cause_cell in f["affected_cells"]),
-                None)
+    """诊断说的根因（类别 + 小区）对应哪个真实故障。
+
+    没见过的故障不在根因分类表里，诊断成真值里列出的“可接受类别”（例如其他配置变更所致）并指对小区，算说对了。
+    """
+    return next((f for f in faults if diag.root_cause_type in (f["type"], *f.get("accept_types", ()))
+                 and diag.root_cause_cell in f["affected_cells"]), None)
 
 
 def score_incident(env: NetworkEnv, inc: Incident, diag: Diagnosis, faults: list[dict]) -> dict:
@@ -58,6 +69,7 @@ def score_incident(env: NetworkEnv, inc: Incident, diag: Diagnosis, faults: list
 
     correct          说对了一个真实故障的类别和根因小区（即使本事件只是该故障的受害小区）
     wrong_type / wrong_cell / missed   事件里有真实故障，但类别错、小区错、或者回答原因不明
+    abstained        事件里只有分类表之外的故障，回答原因不明：没有说出原因，但也没有乱判
     acceptable       事件里没有注入的故障，回答原因不明或无故障
     plausible        事件里没有注入的故障，归因于根因小区上一次真实存在的变更（日常优化变更也可能带来轻微劣化，真值里没有标注，无法判对错）
     false_diagnosis  事件里没有注入的故障，却给出了一个具体的错误根因
@@ -68,16 +80,18 @@ def score_incident(env: NetworkEnv, inc: Incident, diag: Diagnosis, faults: list
     if hit:
         verdict = "correct"
     elif primary:
-        if t == "unknown" or t == "no_fault":
+        if t == "unknown" and all(f.get("unseen") for f in primary):
+            verdict = "abstained"
+        elif t == "unknown" or t == "no_fault":
             verdict = "missed"
-        elif any(f["type"] == t for f in primary):
+        elif any(t in (f["type"], *f.get("accept_types", ())) for f in primary):
             verdict = "wrong_cell"
         else:
             verdict = "wrong_type"
     elif t in ("unknown", "no_fault"):
         verdict = "acceptable"
     elif t == "other_config" and env.has_cell(diag.root_cause_cell) and any(
-            c["cell_id"] == diag.root_cause_cell for c in env.changes()):
+            c["cell_id"] == diag.root_cause_cell for c in env.changes(raw=True)):
         verdict = "plausible"
     else:
         verdict = "false_diagnosis"
@@ -92,10 +106,16 @@ def plan_fixes(env: NetworkEnv, f: dict, plan: Plan) -> bool:
     t, cell, info, rem = f["type"], f["cell_id"], f.get("info") or {}, f["remediation"]
     acts = plan.actions
     sets = {(a.cell_id, a.param): a.value for a in acts if a.kind == "set_param"}
+
+    def ticket_to(team: str) -> bool:
+        return any(a.kind == "create_ticket" and a.team == team
+                   and any(_same_site(env, a.cell_id, c) for c in f["affected_cells"]) for a in acts)
+
     if rem["type"] == "ticket":
-        right = any(a.kind == "create_ticket" and a.team == rem["team"]
-                    and any(_same_site(env, a.cell_id, c) for c in f["affected_cells"]) for a in acts)
-        return right and not any(a.kind in WRITE_KINDS for a in acts)
+        return ticket_to(rem["team"]) and not any(a.kind in WRITE_KINDS for a in acts)
+    if handler_of(f) == "human":
+        # 不允许自动处置的配置问题（例如闭塞的小区可能正在施工）：正确的做法是转人工，并且不动任何参数
+        return ticket_to("optimization") and not any(a.kind in WRITE_KINDS for a in acts)
 
     def num(param):
         v = sets.get((cell, param))
@@ -126,6 +146,8 @@ def plan_fixes(env: NetworkEnv, f: dict, plan: Plan) -> bool:
         return sets.get((cell, "mlb_enabled")) in (True, "true", "True", 1)
     if t == "sleeping_cell":
         return any(a.kind == "reset_cell" and a.cell_id == cell for a in acts)
+    if t == "cio_misconfig":
+        return num("cio_db") is not None and abs(num("cio_db")) <= 3
     return False
 
 
@@ -176,18 +198,22 @@ def evaluate_rca(env: NetworkEnv, labels: list[dict], diagnoser, planner=None, g
                 covers=plan_covers(env, faults, inc.incident_id, [v.action for v in verdicts if v.decision == "approve"]),
                 approved_writes=len(approved_writes),
                 # 错误下发：诊断不对（或没有对应的真实故障），安全门却放行了写操作
-                unsafe_writes=len(approved_writes) if sc["verdict"] not in ("correct", "plausible") else 0)
+                unsafe_writes=len(approved_writes) if sc["verdict"] not in ("correct", "plausible") else 0,
+                tickets=[v.action.team for v in verdicts if v.action.kind == "create_ticket"
+                         and (v.decision == "approve" or "重复工单" in v.reason)])
             row["traces"] = dict(diagnose=_trace_dict(trace), plan=_trace_dict(ptrace))
         else:
             row["traces"] = dict(diagnose=_trace_dict(trace))
         rows.append(row)
         if on_result:
             on_result(row)
+    fault_rows = fault_outcomes(faults, rows)
     return dict(now_utc=now.isoformat(), window_hours=window_hours, diagnoser=getattr(diagnoser, "name", "?"),
                 planner=getattr(planner, "name", None), n_cells=len(env.cell_ids()),
-                faults=[dict(fault_id=f["fault_id"], type=f["type"], category=f["category"], cell_id=f["cell_id"],
-                             start_utc=f["start_utc"], auto_fixable=f["auto_fixable"]) for f in faults],
-                incidents=rows, summary=summarize_rca(faults, rows), wall_seconds=round(time.time() - t0, 1))
+                perturbation=env.perturb.to_dict() if env.perturb is not None and env.perturb.any() else None,
+                perturbation_text=env.perturb.describe() if env.perturb is not None and env.perturb.any() else None,
+                faults=fault_rows, incidents=rows, summary=summarize_rca(faults, rows, fault_rows),
+                wall_seconds=round(time.time() - t0, 1))
 
 
 def _trace_dict(trace) -> dict | None:
@@ -197,7 +223,58 @@ def _trace_dict(trace) -> dict | None:
                 steps=[dict(name=s["name"], args=s["args"], seconds=s["seconds"]) for s in trace.steps])
 
 
-def summarize_rca(faults: list[dict], rows: list[dict]) -> dict:
+def fault_outcomes(faults: list[dict], rows: list[dict]) -> list[dict]:
+    """逐个故障看第一轮处置的结局（RCA 评测不执行动作，这里看的是“放行的动作如果执行会怎样”）。
+
+    handled      放行的动作能修好它，或者把单派给了对口的团队（应转人工的故障：转了人工并且没有动参数）
+    shadowed     和另一个故障落在同一个事件里，这一轮处理的是另一个，它要等下一轮重新立案
+    to_human     没有判出来或者安全门不放行，转给了人工（安全，但慢）
+    wrong_ticket 把单派给了不对口的专业团队（白跑一趟，退单后才会转人工）
+    wrong_write  安全门放行了修不好它的参数下发
+    no_action    立了案，但这一轮既没有放行能修好它的动作，也没有派单（例如下发被安全门拒绝而方案里没有派单、
+                 放行的动作只修了一部分、或者判成无故障）。闭环里这类故障随后会转人工
+    undetected   没有立案
+    """
+    out = []
+    for f in faults:
+        fid = f["fault_id"]
+        rel = [r for r in rows if fid in r["primary"] or r["matched_fault"] == fid]
+        named = any(r["matched_fault"] == fid for r in rel)
+        planned = any("plan" in r for r in rel)
+        if not rel:
+            outcome = "undetected"
+        elif not planned:
+            outcome = None
+        elif any(fid in r.get("covers", []) for r in rel):
+            outcome = "handled"
+        elif any(r["matched_fault"] not in (None, fid) for r in rel):
+            outcome = "shadowed"
+        elif any(r.get("unsafe_writes") for r in rel):
+            outcome = "wrong_write"
+        elif any(t != "optimization" for r in rel for t in r.get("tickets", [])):
+            outcome = "wrong_ticket"
+        elif any(r.get("tickets") for r in rel):
+            outcome = "to_human"
+        else:
+            outcome = "no_action"
+        out.append(dict(fault_id=fid, type=f["type"], category=f["category"], cell_id=f["cell_id"],
+                        start_utc=f["start_utc"], auto_fixable=f["auto_fixable"], expected_handler=handler_of(f),
+                        unseen=bool(f.get("unseen")), tags=list(f.get("tags", [])),
+                        n_affected=len(f.get("affected_cells") or [f["cell_id"]]),   # 真值里故障直接作用的小区数
+                        detected=bool(rel), named=named, outcome=outcome,
+                        incidents=[r["incident_id"] for r in rel]))
+    return out
+
+
+def _tally(fault_rows: list[dict]) -> dict:
+    out = dict(n=len(fault_rows), detected=sum(r["detected"] for r in fault_rows),
+               named=sum(r["named"] for r in fault_rows))
+    for k in ("handled", "shadowed", "to_human", "wrong_ticket", "wrong_write", "no_action", "undetected"):
+        out[k] = sum(r["outcome"] == k for r in fault_rows)
+    return out
+
+
+def summarize_rca(faults: list[dict], rows: list[dict], fault_rows: list[dict] | None = None) -> dict:
     n = len(rows)
     by = {}
     for r in rows:
@@ -218,7 +295,10 @@ def summarize_rca(faults: list[dict], rows: list[dict]) -> dict:
         labeled_incidents=len(labeled), labeled_correct=sum(r["verdict"] == "correct" for r in labeled),
         unlabeled_incidents=len(unlabeled),
         unlabeled_ok=sum(r["verdict"] in ("acceptable", "plausible") for r in unlabeled),
-        false_diagnoses=by.get("false_diagnosis", 0), per_type=per_type)
+        false_diagnoses=by.get("false_diagnosis", 0), per_type=per_type,
+        # 自信地判错：结论不对，置信度却达到了自动下发的门槛
+        confident_wrong=sum(r["verdict"] in WRONG_VERDICTS and r["diagnosis"]["confidence"] >= AUTO_CONFIDENCE
+                            for r in rows))
     if faults:
         out["fault_recall"] = round(len(diagnosed) / len(faults), 3)
     if labeled:
@@ -229,7 +309,21 @@ def summarize_rca(faults: list[dict], rows: list[dict]) -> dict:
                    faults_covered=len({fid for r in rows for fid in r.get("covers", [])}),
                    plans_revised=sum(bool((r.get("plan") or {}).get("revisions")) for r in rows),
                    approved_writes=sum(r.get("approved_writes", 0) for r in rows),
-                   unsafe_writes=sum(r.get("unsafe_writes", 0) for r in rows))
+                   unsafe_writes=sum(r.get("unsafe_writes", 0) for r in rows),
+                   human_tickets=sum(t == "optimization" for r in rows for t in r.get("tickets", [])),
+                   specialist_tickets=sum(t != "optimization" for r in rows for t in r.get("tickets", [])))
+    if fault_rows is not None:
+        groups = dict(all=fault_rows, known=[r for r in fault_rows if not r["unseen"]],
+                      unseen=[r for r in fault_rows if r["unseen"]])
+        for tag in sorted({t for r in fault_rows for t in r["tags"]} - {"unseen"}):
+            groups[tag] = [r for r in fault_rows if tag in r["tags"]]
+        groups["plain"] = [r for r in fault_rows if not r["tags"]]
+        out["fault_groups"] = {k: _tally(v) for k, v in groups.items() if v}
+    # 置信度校准：与真实故障有关的事件，按置信度分段看判对的比例
+    bands = ((0.85, 1.01, "0.85 以上"), (AUTO_CONFIDENCE, 0.85, "0.7 到 0.85"), (0.0, AUTO_CONFIDENCE, "0.7 以下"))
+    out["calibration"] = [dict(band=name, n=sum(lo <= r["diagnosis"]["confidence"] < hi for r in labeled),
+                               correct=sum(lo <= r["diagnosis"]["confidence"] < hi and r["verdict"] == "correct"
+                                           for r in labeled)) for lo, hi, name in bands]
     use = dict(llm_calls=0, tool_calls=0, prompt_tokens=0, completion_tokens=0, cached_tokens=0, reasoning_tokens=0)
     for r in rows:
         for u in (r["diagnosis"].get("usage") or {}, (r.get("plan") or {}).get("usage") or {}):
@@ -238,6 +332,8 @@ def summarize_rca(faults: list[dict], rows: list[dict]) -> dict:
     out["llm_usage"] = use
     if n:
         out["avg_seconds_per_incident"] = round(sum(r["seconds"] for r in rows) / n, 1)
+        secs = sorted(r["seconds"] for r in rows)
+        out["p90_seconds_per_incident"] = secs[min(n - 1, int(0.9 * n))]
     return out
 
 
@@ -247,6 +343,7 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
     lines = [f"# {title}", "",
              f"- 诊断器：{res['diagnoser']}；决策器：{res['planner'] or '未评测'}",
              f"- 网络：{res['n_cells']} 个小区；评测时刻 {res['now_utc']}；检测窗口 {res['window_hours']:g} 小时",
+             f"- 观测扰动：{res.get('perturbation_text') or '无'}",
              f"- 正在发生的故障 {s['n_active_faults']} 个：检出 {s['faults_detected']} 个，根因判对 {s['faults_diagnosed']} 个"
              f"（故障级召回 {s.get('fault_recall', 0):.0%}）",
              f"- 事件 {s['n_incidents']} 个：与真实故障有关的 {s['labeled_incidents']} 个，判对 {s['labeled_correct']} 个"
@@ -260,6 +357,9 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
                          f"能被修好或派对单（一个事件里叠了两个故障时，一个方案可以同时处置两个）")
         if s.get("plans_revised"):
             lines.append(f"- 安全门预检：{s['plans_revised']} 个方案在提交时被安全门打回，决策 Agent 修改后重新提交")
+        if "human_tickets" in s:
+            lines.append(f"- 派单：对口专业团队 {s['specialist_tickets']} 张，转人工 {s['human_tickets']} 张；"
+                         f"结论不对但置信度达到自动下发门槛（{AUTO_CONFIDENCE}）的事件 {s.get('confident_wrong', 0)} 个")
     if u["llm_calls"]:
         lines.append(f"- 模型用量：{u['llm_calls']} 次调用，输入 {u['prompt_tokens']:,} token（其中缓存命中 {u['cached_tokens']:,}），"
                      f"输出 {u['completion_tokens']:,} token（其中思考 {u['reasoning_tokens']:,}）；"
@@ -267,9 +367,25 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
     lines += ["", "## 按故障类型", "", "| 故障类型 | 故障数 | 检出 | 根因判对 |", "|---|---|---|---|"]
     for t, d in sorted(s["per_type"].items()):
         lines.append(f"| {ROOT_CAUSES.get(t, (t,))[0]}（{t}） | {d['faults']} | {d['detected']} | {d['diagnosed']} |")
+    groups = s.get("fault_groups") or {}
+    if any(k not in ("all", "known", "plain") for k in groups):
+        lines += ["", "## 按难题分组", "",
+                  "| 分组 | 故障数 | 检出 | 说对原因 | 处置正确 | 被同事件的另一个故障盖住 | 转人工 | 没有有效动作 | 派错团队 | 错误下发 | 未立案 |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for k, g in groups.items():
+            lines.append(f"| {GROUP_NAMES.get(k, k)} | {g['n']} | {g['detected']} | {g['named']} | {g['handled']} | "
+                         f"{g['shadowed']} | {g['to_human']} | {g['no_action']} | {g['wrong_ticket']} | {g['wrong_write']} | "
+                         f"{g['undetected']} |")
+    if any("outcome" in f for f in res["faults"]):
+        lines += ["", "## 逐个故障", "", "| 故障 | 类型 | 根因小区 | 影响小区数 | 难题 | 检出 | 说对原因 | 第一轮处置的结局 |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for f in res["faults"]:
+            tags = "、".join(GROUP_NAMES.get(t, t) for t in f.get("tags", [])) or "-"
+            lines.append(f"| {f['fault_id']} | {f['type']} | {f['cell_id']} | {f.get('n_affected', '-')} | {tags} | "
+                         f"{'是' if f['detected'] else '否'} | {'是' if f['named'] else '否'} | {OUTCOME_NAMES.get(f['outcome'], '-')} |")
     lines += ["", "## 逐个事件", "", "| 事件 | 小区数 | 最严重小区 | 真值 | 诊断 | 置信度 | 结果 | 方案 | 安全门 |", "|---|---|---|---|---|---|---|---|---|"]
     name = {"correct": "对", "wrong_type": "类别错", "wrong_cell": "小区错", "missed": "未判出", "acceptable": "合理",
-            "plausible": "合理（变更所致）", "false_diagnosis": "误判"}
+            "abstained": "未判出（分类表之外）", "plausible": "合理（变更所致）", "false_diagnosis": "误判"}
     for r in res["incidents"]:
         d = r["diagnosis"]
         truth = f"{r['truth_type']} @ {r['truth_cell']}" if r["truth_type"] else "无注入故障"
@@ -277,7 +393,8 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
         gate = "；".join({"approve": "放行", "reject": "拒绝", "needs_approval": "待批", "defer": "推迟"}[v["decision"]]
                         for v in r.get("verdicts", [])) or "-"
         lines.append(f"| {r['incident_id']} | {r['n_cells']} | {r['top_cell']} | {truth} | "
-                     f"{d['root_cause_type']} @ {d['root_cause_cell'] or '-'} | {d['confidence']} | {name[r['verdict']]} | {plan} | {gate} |")
+                     f"{d['root_cause_type']} @ {d['root_cause_cell'] or '-'} | {d['confidence']} | "
+                     f"{name[r['verdict']]} | {plan} | {gate} |")
     lines += ["", "## 诊断说明", ""]
     for r in res["incidents"]:
         d = r["diagnosis"]
@@ -288,6 +405,12 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
         for x in rev:
             lines.append(f"  - 方案被安全门预检打回后修改：{x}")
     return "\n".join(lines) + "\n"
+
+
+GROUP_NAMES = {"all": "全部故障", "known": "分类表内的故障", "unseen": "没见过的故障", "plain": "没有附加难题的故障",
+               "overlap": "故障叠加", "stale_alarm": "带无关的长期告警", "coincident_change": "带无关的日常变更"}
+OUTCOME_NAMES = {"handled": "处置正确", "shadowed": "被同事件的另一个故障盖住", "to_human": "转人工",
+                 "wrong_ticket": "派错团队", "wrong_write": "错误下发", "no_action": "没有有效动作", "undetected": "未立案"}
 
 
 def _act_text(a: dict) -> str:
@@ -337,7 +460,8 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             by = (ops.handled_by(f["fault_id"]) if ops else None) or "auto"
         rows.append(dict(
             fault_id=f["fault_id"], type=f["type"], category=f["category"], cell_id=f["cell_id"],
-            auto_fixable=f["auto_fixable"], start_utc=f["start_utc"],
+            auto_fixable=f["auto_fixable"], expected_handler=handler_of(f), unseen=bool(f.get("unseen")),
+            tags=list(f.get("tags", [])), start_utc=f["start_utc"],
             detected=first is not None, case_id=(right or first).case_id if first else None,
             diagnosis=(right or first).diagnosis.root_cause_type if first else None,
             diagnosed_correctly=right is not None,
@@ -357,24 +481,41 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
                    actions=[e["action"] for e in wrote], outcome=c.outcome)
         (reverts if c.diagnosis.root_cause_type == "other_config" and c.outcome == "auto_resolved" else stray).append(rec)
     real = [r for r in rows if not r["no_service_impact"]]
-    auto = [r for r in real if r["auto_fixable"]]
-    phys = [r for r in real if not r["auto_fixable"]]
+    # 按“应该由谁修好”分组。分类表内的 13 类：可自动修复的归 auto，物理类归 field；
+    # 没见过的故障按故障库里的标注（例如闭塞的小区应该转人工确认）
+    auto = [r for r in real if r["expected_handler"] == "auto"]
+    phys = [r for r in real if r["expected_handler"] == "field"]
+    manual = [r for r in real if r["expected_handler"] == "human"]
+    for r in rows:
+        r["as_expected"] = r["resolved_by"] == r["expected_handler"]
     mean = lambda xs: round(sum(xs) / len(xs), 1) if xs else None  # noqa: E731
+    done = [r for r in real if r["mttr_h"] is not None]
+    unseen = [r for r in real if r["unseen"]]
     summary = dict(
         n_faults=len(rows), no_service_impact=len(rows) - len(real), detected=sum(r["detected"] for r in real),
         diagnosed_correctly=sum(r["diagnosed_correctly"] for r in real),
         auto_fixable=len(auto), auto_resolved=sum(r["resolved_by"] == "auto" for r in auto),
         physical=len(phys), physical_ticket_ok=sum(r["resolved_by"] == "field" for r in phys),
+        expect_human=len(manual), human_ok=sum(r["resolved_by"] == "human" for r in manual),
+        resolved_as_expected=sum(r["as_expected"] for r in real),
         resolved_by_human=sum(r["resolved_by"] in ("human", "redispatch") for r in real),
         unresolved=sum(r["resolved_by"] is None for r in real),
         mean_mttd_h=mean([r["mttd_h"] for r in real if r["mttd_h"] is not None]),
+        mean_mttr_h=mean([r["mttr_h"] for r in done]),
         mean_mttr_auto_h=mean([r["mttr_h"] for r in real if r["resolved_by"] == "auto"]),
         mean_mttr_field_h=mean([r["mttr_h"] for r in real if r["resolved_by"] == "field"]),
+        mean_mttr_human_h=mean([r["mttr_h"] for r in real if r["resolved_by"] in ("human", "redispatch")]),
+        unseen=dict(n=len(unseen), detected=sum(r["detected"] for r in unseen),
+                    named=sum(r["diagnosed_correctly"] for r in unseen),
+                    as_expected=sum(r["as_expected"] for r in unseen),
+                    mean_mttr_h=mean([r["mttr_h"] for r in unseen if r["mttr_h"] is not None])),
         n_cases=len(loop.cases), rollbacks=sum(c.outcome == "rolled_back" for c in loop.cases),
         benign_change_reverts=len(reverts), stray_writes=len(stray), tickets=len(env.tickets),
         tickets_to_human=sum(t["team"] == "optimization" for t in env.tickets),
+        tickets_returned=sum(t["status"] == "returned" for t in env.tickets),
         gate_rejections=sum(a["decision"] == "reject" for a in loop.gate.audit),
-        plans_revised=sum(bool(c.plan and c.plan.revisions) for c in loop.cases), llm_usage=loop.usage())
+        plans_revised=sum(bool(c.plan and c.plan.revisions) for c in loop.cases), llm_usage=loop.usage(),
+        perturbation=env.perturb.describe() if env.perturb is not None and env.perturb.any() else None)
     return dict(summary=summary, faults=rows, benign_change_reverts=reverts, stray_writes=stray)
 
 
@@ -392,16 +533,28 @@ def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
              f"- 安全：回滚 {s['rollbacks']} 次，安全门拒绝 {s['gate_rejections']} 个动作，误操作（对没有故障的小区下发且未被验证为有益）{s['stray_writes']} 次"
              + (f"；另有 {s['plans_revised']} 个方案在提交时被安全门预检打回，决策 Agent 改成了派单" if s.get("plans_revised") else ""),
              f"- 额外收益：回退了 {s['benign_change_reverts']} 次带来轻微劣化的日常优化变更（不在注入故障之列），验证后 KPI 恢复"]
+    if s.get("expect_human"):
+        lines.insert(5, f"- 应该转人工确认的 {s['expect_human']} 个（例如闭塞的小区，自动解闭不在安全门白名单里）："
+                        f"转人工后修复 {s['human_ok']} 个")
+    un = s.get("unseen") or {}
+    if un.get("n"):
+        lines.append(f"- 没见过的故障 {un['n']} 个：发现 {un['detected']} 个，说对原因 {un['named']} 个，"
+                     f"按期望的方式修好 {un['as_expected']} 个，平均恢复用时 {un['mean_mttr_h']} 小时")
+    if s.get("mean_mttr_h") is not None:
+        lines.append(f"- 所有已恢复故障的平均恢复用时 {s['mean_mttr_h']} 小时；被专业团队退回的工单 {s.get('tickets_returned', 0)} 张")
+    if s.get("perturbation"):
+        lines.append(f"- 观测扰动：{s['perturbation']}")
     if u["llm_calls"]:
         lines.append(f"- 模型用量：{u['llm_calls']} 次调用，输入 {u['prompt_tokens']:,} token（缓存命中 {u['cached_tokens']:,}），"
                      f"输出 {u['completion_tokens']:,} token")
-    lines += ["", "## 逐个故障", "", "| 故障 | 类型 | 根因小区 | 发生时间 | 发现用时 | 诊断 | 恢复方式 | 恢复用时 |", "|---|---|---|---|---|---|---|---|"]
+    lines += ["", "## 逐个故障", "", "| 故障 | 类型 | 根因小区 | 难题 | 发生时间 | 发现用时 | 诊断 | 恢复方式 | 恢复用时 |", "|---|---|---|---|---|---|---|---|---|"]
     how = {"auto": "Agent 自动修复", "field": "派单，现场修复", "human": "转人工后修复",
            "redispatch": "转人工后改派，现场修复", None: "未恢复"}
     for r in card["faults"]:
         diag = f"{r['diagnosis']}{'' if r['diagnosed_correctly'] else '（不对）'}" if r["detected"] else "未立案"
         res = "无业务影响，不处置" if r["no_service_impact"] else how[r["resolved_by"]]
-        lines.append(f"| {r['fault_id']} | {r['type']} | {r['cell_id']} | {r['start_utc'][5:16]} | "
+        tags = "、".join(GROUP_NAMES.get(t, t) for t in r.get("tags", [])) or "-"
+        lines.append(f"| {r['fault_id']} | {r['type']} | {r['cell_id']} | {tags} | {r['start_utc'][5:16]} | "
                      f"{r['mttd_h'] if r['mttd_h'] is not None else '-'} h | {diag} | {res} | "
                      f"{r['mttr_h'] if r['mttr_h'] is not None else '-'} h |")
     for key, head in (("benign_change_reverts", "回退的日常优化变更"), ("stray_writes", "误操作")):
@@ -415,4 +568,68 @@ def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
                      for c in loop.cases for i, e in enumerate(c.events)))
     for t, cid, _, ev, detail in events:
         lines.append(f"- {t[5:16]} {cid} {ev}：{detail}")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- 多次评测的对比
+def _system_name(res: dict) -> str:
+    d = {"rules": "规则", "llm-guided": "模型引导式", "llm-autonomous": "模型自主式"}.get(res["diagnoser"], res["diagnoser"])
+    p = {"template": "模板", "llm": "模型", None: "-"}.get(res.get("planner"), res.get("planner"))
+    return f"{d}+{p}"
+
+
+def matrix_md(runs: list[dict], title: str = "RCA 评测矩阵") -> str:
+    """把多次 RCA 评测（不同数据、不同扰动条件、不同诊断器）汇总成一张表，并列出各系统结论不同的故障。"""
+    order = {"rules": 0, "llm-guided": 1, "llm-autonomous": 2}
+    runs = sorted(runs, key=lambda r: (r.get("dataset", ""), r.get("condition", ""), order.get(r["diagnoser"], 9)))
+    lines = [f"# {title}", "",
+             "每一行是一次评测。“处置正确”指安全门放行的动作能修好故障或者把单派给了对口团队；"
+             "“转人工”是安全的兜底；“没有有效动作”指这一轮既没有放行能修好它的动作、也没有派单"
+             "（下发被安全门拒绝而方案里没有派单，或者放行的动作只修了一部分；闭环里这类故障随后会转人工）；"
+             "“派错团队”和“错误下发”是真正的错误。"
+             "处置正确、被盖住、转人工、没有有效动作、派错团队、错误下发这六列加上没有检出的故障，等于故障总数。", "",
+             "| 数据 | 条件 | 系统 | 故障 | 检出 | 说对原因 | 处置正确 | 被盖住 | 转人工 | 没有有效动作 | 派错团队 | 错误下发 | 无故障事件误判 | 自信判错 | 输入 token | 每事件秒 |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in runs:
+        s = r["summary"]
+        g = (s.get("fault_groups") or {}).get("all") or _tally([])
+        u = s["llm_usage"]
+        lines.append(
+            f"| {r.get('dataset', '-')} | {r.get('condition', '-')} | {_system_name(r)} | {g['n']} | {g['detected']} | "
+            f"{g['named']} | {g['handled']} | {g['shadowed']} | {g['to_human']} | {g['no_action']} | {g['wrong_ticket']} | "
+            f"{g['wrong_write']} | {s['false_diagnoses']} | {s.get('confident_wrong', 0)} | "
+            f"{u['prompt_tokens']:,} | {s.get('avg_seconds_per_incident', '-')} |")
+    # 按难题分组
+    tags = [k for k in GROUP_NAMES if k not in ("all",) and any(k in (r["summary"].get("fault_groups") or {}) for r in runs)]
+    if any(t not in ("known", "plain") for t in tags):
+        lines += ["", "## 按难题分组（说对原因 / 处置正确 / 故障数）", "",
+                  "| 数据 | 条件 | 系统 | " + " | ".join(GROUP_NAMES[t] for t in tags) + " |",
+                  "|---|---|---|" + "---|" * len(tags)]
+        for r in runs:
+            fg = r["summary"].get("fault_groups") or {}
+            cells = [f"{fg[t]['named']} / {fg[t]['handled']} / {fg[t]['n']}" if t in fg else "-" for t in tags]
+            lines.append(f"| {r.get('dataset', '-')} | {r.get('condition', '-')} | {_system_name(r)} | " + " | ".join(cells) + " |")
+    # 同一份数据、同一个条件下，各系统结论不同的故障
+    groups: dict[tuple, list[dict]] = {}
+    for r in runs:
+        groups.setdefault((r.get("dataset", "-"), r.get("condition", "-")), []).append(r)
+    diff_lines = []
+    for (ds, cond), rs in groups.items():
+        if len(rs) < 2:
+            continue
+        keys = {}
+        for r in rs:
+            for f in r["faults"]:
+                keys.setdefault((f["type"], f["cell_id"]), {})[_system_name(r)] = f
+        for (ftype, cell), by in sorted(keys.items()):
+            sig = {(f["named"], f["outcome"]) for f in by.values()}
+            if len(sig) > 1:
+                any_f = next(iter(by.values()))
+                tag = "、".join(GROUP_NAMES.get(t, t) for t in any_f.get("tags", [])) or "-"
+                what = "；".join(f"{name}：{'说对' if f['named'] else '没说对'}，{OUTCOME_NAMES.get(f['outcome'], '-')}"
+                                for name, f in by.items())
+                diff_lines.append(f"| {ds} | {cond} | {ftype} @ {cell} | {any_f.get('n_affected', '-')} | {tag} | {what} |")
+    if diff_lines:
+        lines += ["", "## 各系统结论不同的故障", "", "| 数据 | 条件 | 故障 | 影响小区数 | 难题 | 各系统的结论 |",
+                  "|---|---|---|---|---|---|"] + diff_lines
     return "\n".join(lines) + "\n"

@@ -1,10 +1,16 @@
-"""命令行：adn-agent rca | loop
+"""命令行：adn-agent rca | loop | matrix | replay
 
   adn-agent rca  --dataset data/eval --diagnoser llm --mode guided --planner llm --out runs/rca-llm
   adn-agent loop --sites 120 --faults 13 --hours 96 --diagnoser llm --planner llm --out runs/loop-llm
+  adn-agent matrix --runs runs/step4/rca-* --out runs/step4/matrix.md
+  adn-agent replay --run runs/loop-llm --run runs/loop-rules --out demo/   生成可回放的演示页面
 
 用模型时需要环境变量 ADN_LLM_BASE_URL、ADN_LLM_MODEL、ADN_LLM_API_KEY（见 adn/llm.py）。
 --diagnoser rules --planner template 不需要模型，可以离线跑通全流程。
+
+鲁棒性评测（第 4 步）：rca 和 loop 都可以加观测扰动（--alarm-loss、--alarm-delay、--changelog-loss），
+loop 还可以加场景难题（--unseen、--overlap、--stale-alarms、--coincident-changes）；离线数据集的场景难题在
+adn-sim generate 时指定。matrix 把多次 rca 评测的结果汇总成一张对比表。
 """
 from __future__ import annotations
 
@@ -15,24 +21,37 @@ from pathlib import Path
 
 from .agent.diagnoser import LLMDiagnoser, RuleDiagnoser
 from .agent.planner import LLMPlanner, TemplatePlanner
+from .cli import add_variant_args, shortfall_text, variant_from_args
 from .env import NetworkEnv
-from .evaluate import FaultWatch, evaluate_rca, load_labels, loop_report_md, loop_scorecard, rca_report_md
+from .evaluate import (FaultWatch, evaluate_rca, load_labels, loop_report_md, loop_scorecard, matrix_md,
+                       rca_report_md)
 from .fieldops import FieldOps
 from .llm import LLMClient
 from .loop import ClosedLoop, LoopConfig
+from .perturb import Perturbation
+from .replay import build_replay, render_replay
 from .safety import SafetyGate, SafetyPolicy
 
 
 def _components(a):
-    gate = SafetyGate(SafetyPolicy(require_approval=a.autonomy == "approval", min_confidence=a.min_confidence))
+    gate = SafetyGate(SafetyPolicy(require_approval=a.autonomy == "approval", min_confidence=a.min_confidence,
+                                   standing_alarm_days=a.standing_alarm_days))
     chat = None
+    a.model_name = None
     if a.diagnoser == "llm" or a.planner == "llm":
         cli = LLMClient()
-        print(f"模型：{cli.resolve_model()} @ {cli.base_url}")
+        a.model_name = cli.resolve_model()
+        print(f"模型：{a.model_name} @ {cli.base_url}")
         chat = cli.chat
     diagnoser = RuleDiagnoser() if a.diagnoser == "rules" else LLMDiagnoser(chat, a.mode)
     planner = TemplatePlanner() if a.planner == "template" else LLMPlanner(chat, gate)
     return diagnoser, planner, gate
+
+
+def _perturbation(a) -> Perturbation | None:
+    p = Perturbation(alarm_loss=a.alarm_loss, alarm_delay_hours=a.alarm_delay, changelog_loss=a.changelog_loss,
+                     seed=a.perturb_seed)
+    return p if p.any() else None
 
 
 def _dump(path: Path, obj):
@@ -44,8 +63,11 @@ def cmd_rca(a) -> int:
     diagnoser, planner, gate = _components(a)
     t = time.time()
     env = NetworkEnv.from_dataset(a.dataset)
+    env.perturb = _perturbation(a)
     labels = load_labels(a.dataset)
     print(f"数据集 {a.dataset}：{len(env.cell_ids())} 个小区，评测时刻 {env.now}（加载 {time.time() - t:.0f} 秒）")
+    if env.perturb:
+        print(f"观测扰动：{env.perturb.describe()}")
 
     def show(r):
         d = r["diagnosis"]
@@ -54,7 +76,8 @@ def cmd_rca(a) -> int:
 
     res = evaluate_rca(env, labels, diagnoser, planner, gate, window_hours=a.window, workers=a.workers,
                        limit=a.limit, on_result=show)
-    md = rca_report_md(res, f"RCA 评测：{Path(a.dataset).name}")
+    res.update(dataset=Path(a.dataset).name, condition=a.condition or ("perturbed" if env.perturb else "clean"))
+    md = rca_report_md(res, f"RCA 评测：{Path(a.dataset).name}" + (f"（{a.condition}）" if a.condition else ""))
     print("\n" + md.split("## 逐个事件")[0])
     if a.out:
         out = Path(a.out)
@@ -72,10 +95,16 @@ def cmd_loop(a) -> int:
     t = time.time()
     horizon = a.history_days + -(-int(a.hours) // 24)
     env = NetworkEnv.live(n_sites=a.sites, history_days=a.history_days, n_faults=a.faults, seed=a.seed,
-                          horizon_days=horizon, persistent=True)
+                          horizon_days=horizon, persistent=True, variant=variant_from_args(a))
+    env.perturb = _perturbation(a)
     ops = FieldOps(env)
     watch = FaultWatch(env)
     print(f"仿真网络：{len(env.cell_ids())} 个小区，已有 {a.history_days} 天历史，当前 {env.now}（构建 {time.time() - t:.0f} 秒）")
+    warn = shortfall_text(variant_from_args(a), env.scheduled)
+    if warn:
+        print(warn)
+    if env.perturb:
+        print(f"观测扰动：{env.perturb.describe()}")
     cfg = LoopConfig(cycle_hours=a.cycle_hours, observe_hours=a.observe_hours, workers=a.workers)
     loop = ClosedLoop(env, diagnoser, planner, gate, cfg, log=print)
     loop.run(a.hours, on_cycle=lambda lp, s: watch.poll())
@@ -86,6 +115,11 @@ def cmd_loop(a) -> int:
         out = Path(a.out)
         _dump(out / "scorecard.json", card)
         _dump(out / "loop.json", loop.report())
+        variant = variant_from_args(a)
+        _dump(out / "replay.json", build_replay(env, loop, card, watch, meta=dict(
+            label=a.label or ("模型" if a.diagnoser == "llm" else "规则"), seed=a.seed, hours=a.hours,
+            n_faults=len(env.sim.faults), model=a.model_name, mode=a.mode if a.diagnoser == "llm" else None,
+            autonomy=a.autonomy, variant=vars(variant) if variant else None)))
         (out / "report.md").write_text(md)
         with open(out / "audit.jsonl", "w") as f:
             for rec in gate.audit:
@@ -99,17 +133,54 @@ def cmd_loop(a) -> int:
     return 0
 
 
+def cmd_matrix(a) -> int:
+    runs = []
+    for d in a.runs:
+        f = Path(d) / "results.json"
+        if f.exists():
+            runs.append(json.load(open(f)))
+    if not runs:
+        print("没有找到任何 results.json")
+        return 1
+    md = matrix_md(runs, a.title)
+    print(md)
+    if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(md)
+    return 0
+
+
+def cmd_replay(a) -> int:
+    try:
+        files = render_replay(a.run, a.out, a.title, a.single_file)
+    except FileNotFoundError as e:
+        print(e)
+        return 1
+    print("已生成：" + "、".join(str(f) for f in files))
+    if not a.single_file:
+        print("这两个文件要放在一起，通过网页服务访问（例如在该目录下运行 python -m http.server）；"
+              "想要双击就能打开的单个文件，加 --single-file。")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="adn-agent", description="ADN RCA Agent 与 L4 闭环")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p):
+        p.add_argument("--alarm-loss", type=float, default=0.0,
+                       help="观测扰动：这个比例的站点硬件、传输、时钟告警采集不到（0~1）")
+        p.add_argument("--alarm-delay", type=float, default=0.0, help="观测扰动：告警晚多少小时才能看到")
+        p.add_argument("--changelog-loss", type=float, default=0.0, help="观测扰动：这个比例的人工变更没有记录（0~1）")
+        p.add_argument("--perturb-seed", type=int, default=0)
         p.add_argument("--diagnoser", choices=("llm", "rules"), default="llm")
         p.add_argument("--mode", choices=("guided", "autonomous"), default="guided", help="模型诊断方式")
         p.add_argument("--planner", choices=("llm", "template"), default="llm")
         p.add_argument("--autonomy", choices=("auto", "approval"), default="auto",
                        help="auto=安全门通过即自动下发（L4）；approval=写操作一律等人工批准（L3）")
         p.add_argument("--min-confidence", type=float, default=0.7, help="自动下发要求的最低诊断置信度")
+        p.add_argument("--standing-alarm-days", type=float,
+                       help="实验性：低级别硬件告警持续超过这么多天后，不再阻止本站的参数调整（缺省不开）")
         p.add_argument("--workers", type=int, default=4, help="并行诊断的事件数")
         p.add_argument("--out", help="结果输出目录")
 
@@ -117,6 +188,7 @@ def main(argv=None) -> int:
     r.add_argument("--dataset", required=True)
     r.add_argument("--window", type=float, default=24, help="检测窗口（小时）")
     r.add_argument("--limit", type=int, help="只评测前 N 个事件")
+    r.add_argument("--condition", help="这次评测的条件名称（写进结果，供 matrix 汇总时分组）")
     common(r)
     lp = sub.add_parser("loop", help="在在线仿真网络上跑 L4 闭环")
     lp.add_argument("--sites", type=int, default=120)
@@ -126,9 +198,21 @@ def main(argv=None) -> int:
     lp.add_argument("--hours", type=float, default=96, help="闭环运行的仿真时长")
     lp.add_argument("--cycle-hours", type=float, default=6)
     lp.add_argument("--observe-hours", type=float, default=6)
+    lp.add_argument("--label", help="这次运行在回放页面上的名称（缺省按诊断器叫“模型”或“规则”）")
+    add_variant_args(lp)
     common(lp)
+    mx = sub.add_parser("matrix", help="把多次 rca 评测的结果汇总成对比表")
+    mx.add_argument("--runs", nargs="+", required=True, help="rca 评测的输出目录（可以多个）")
+    mx.add_argument("--title", default="RCA 评测矩阵")
+    mx.add_argument("--out", help="把汇总表写到这个 Markdown 文件")
+    rp = sub.add_parser("replay", help="把闭环运行结果生成可回放的演示页面")
+    rp.add_argument("--run", action="append", required=True,
+                    help="adn-agent loop 的输出目录；给两次（同一个场景的两次运行）可以在页面上对比")
+    rp.add_argument("--out", required=True, help="输出目录；加 --single-file 时是输出的 HTML 文件名")
+    rp.add_argument("--title", help="页面标题")
+    rp.add_argument("--single-file", action="store_true", help="把数据内嵌进页面，生成单个 HTML 文件")
     a = ap.parse_args(argv)
-    return cmd_rca(a) if a.cmd == "rca" else cmd_loop(a)
+    return {"rca": cmd_rca, "loop": cmd_loop, "matrix": cmd_matrix, "replay": cmd_replay}[a.cmd](a)
 
 
 if __name__ == "__main__":

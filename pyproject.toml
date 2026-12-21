@@ -23,7 +23,7 @@ adn-agent = "adn.agent_cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-adn = ["kb/*.md"]
+adn = ["kb/*.md", "*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

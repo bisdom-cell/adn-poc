@@ -44,7 +44,9 @@ RAT_CFG = {
     "NR": dict(users=30, cap=160, bw=100, se=5.5, vol=60, mob=0.35),
 }
 
-PHYS_KEYS = ("ul_extra_db", "flap", "hw_down", "sleeping", "vswr_db", "sync_loss", "traffic_mult")
+PHYS_KEYS = ("ul_extra_db", "flap", "hw_down", "sleeping", "vswr_db", "sync_loss", "traffic_mult", "bh_limit")
+# 小区个体偏置在这个范围内属于日常调整，落在切换迟滞的余量里，不影响切换时机；超出的部分才会改变切换早晚
+CIO_HO_DEADBAND_DB = 3.0
 
 
 def _sigmoid(x):
@@ -302,6 +304,8 @@ class NetworkSimulator:
         # --- 移动性与切换
         pci_c = self._pci_conflict(m, p["pci"].astype(int))
         a3 = p["a3_offset_db"] + p["hysteresis_db"]
+        # 个体偏置过大等效于整体抬高切换门限（正值：用户被“粘”在本小区，切换过晚）或压低门限（负值：过早切出）
+        a3 = a3 + np.sign(p["cio_db"]) * np.clip(np.abs(p["cio_db"]) - CIO_HO_DEADBAND_DB, 0, None)
         late = np.clip(a3 - 5, 0, None) ** 2
         early = np.clip(2 - a3, 0, None)
         ulterm = _sigmoid((ul + 106) / 2.5)
@@ -328,9 +332,18 @@ class NetworkSimulator:
 
         served = 1 - np.clip(util_raw - 1, 0, 0.6)
         dl_vol = users * cfg["vol"] * served * rng.lognormal(0, 0.1, n)
-        ul_vol = dl_vol * 0.12 * (1 - 0.5 * ulterm)
         peak = cfg["bw"] * cfg["se"] * cqi / 15
         thp = peak * np.clip(1 - 0.85 * util, 0.03, 1) ** 0.8 * (1 - 0.5 * ulterm * 0.3)
+        # 回传带宽受限（bh_limit 是剩余带宽占基站峰值容量的比例）：空口一切正常，但数据送不过来，
+        # 用户速率被回传卡住，越忙越明显；空口资源反而用不满
+        bh = ph["bh_limit"]
+        limited = (bh > 0) & ~off
+        if limited.any():
+            rho = np.minimum(util[limited] / bh[limited], 1.1)
+            cap_thp = bh[limited] * cfg["bw"] * cfg["se"] * np.clip(1 - 0.85 * rho, 0.03, 1) ** 0.8
+            thp[limited] = np.minimum(thp[limited], cap_thp)
+            dl_vol[limited] = np.minimum(dl_vol[limited], bh[limited] * cfg["cap"] * cfg["vol"])
+        ul_vol = dl_vol * 0.12 * (1 - 0.5 * ulterm)
 
         # 睡眠小区：无告警、可用率 100%，但几乎没有业务
         if sleeping.any():
@@ -343,6 +356,8 @@ class NetworkSimulator:
             arr[off] = 0.0
         cqi = np.where(off, 0.0, cqi)
         util_pct = np.where(off, 0.0, np.clip(util * 100 + rng.normal(0, 1.0, n), 0, 100))
+        if limited.any():
+            util_pct[limited] = np.minimum(util_pct[limited], 110 * bh[limited])
         ul = np.where(hw | p["locked"], np.nan, ul)
 
         self.prev_load[rat] = np.where(off, 0.0, util)

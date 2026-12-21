@@ -38,6 +38,8 @@ class NetworkEnv:
         self._labels = labels  # 仅供评测脚本使用，工具层不读取
         self.tickets: list[dict] = []
         self.on_ticket = None  # 仿真里“现场处理”的钩子（见 fieldops.py），Agent 不可见
+        self.perturb = None          # 观测扰动（见 perturb.py）：只影响 Agent 侧看到的告警和变更日志
+        self.scheduled: dict = {}    # 在线环境实际排上的基础故障和难题数量（见 generate.build_scenario）
         self._nearby_cache: dict[str, list[dict]] = {}
         self._typical_cache: dict = {}
 
@@ -70,20 +72,24 @@ class NetworkEnv:
     @classmethod
     def live(cls, n_sites: int = 200, history_days: int = 4, n_faults: int = 10, seed: int = 42,
              warmup_days: int = 2, start: datetime = datetime(2026, 12, 1, tzinfo=timezone.utc),
-             verbose: bool = False, horizon_days: int | None = None, persistent: bool = False) -> "NetworkEnv":
+             verbose: bool = False, horizon_days: int | None = None, persistent: bool = False,
+             variant=None) -> "NetworkEnv":
         """在线环境。先仿真 history_days 天作为历史；horizon_days 大于 history_days 时，
-        故障排在整个 horizon 内，历史之后的故障会在 advance() 推进时间时陆续发生。"""
+        故障排在整个 horizon 内，历史之后的故障会在 advance() 推进时间时陆续发生。
+        variant 见 generate.Variant（第 4 步的难题：没见过的故障、故障叠加、误导性的告警和变更）。"""
         from .generate import build_scenario  # 避免循环导入
 
         sc = build_scenario(n_sites, max(horizon_days or 0, history_days), n_faults, seed, warmup_days, start,
-                            persistent)
+                            persistent, variant)
         frames = []
         for i in range(history_days * 24 * 60 // STEP_MIN):
             frames.append(sc.sim.step())
             if verbose and (i + 1) % 96 == 0:
                 print(f"  simulated day {(i + 1) // 96}/{history_days}")
         topo = pd.DataFrame(sc.sim.topo.to_records())
-        return cls(topo, pd.concat(frames, ignore_index=True), {}, [], [], sim=sc.sim, labels=sc.labels)
+        env = cls(topo, pd.concat(frames, ignore_index=True), {}, [], [], sim=sc.sim, labels=sc.labels)
+        env.scheduled = sc.placed      # 实际排上的基础故障和难题数量，只用于运行报告
+        return env
 
     # ------------------------------------------------------------------ 基础属性
     @property
@@ -116,10 +122,15 @@ class NetworkEnv:
             return dict(params=dict(c.params), neighbors=list(c.neighbors))
         return copy.deepcopy(self._cm[cell_id])
 
-    def changes(self) -> list[dict]:
-        return list(self.sim.cm_log) if self.sim else list(self._changes)
+    def changes(self, raw: bool = False) -> list[dict]:
+        """变更日志。raw=True 返回没有观测扰动的原始日志，只给评测和仿真世界用，Agent 侧一律用缺省值。"""
+        out = list(self.sim.cm_log) if self.sim else list(self._changes)
+        if self.perturb is not None and not raw:
+            out = self.perturb.filter_changes(out)
+        return out
 
-    def alarms(self) -> list[dict]:
+    def alarms(self, raw: bool = False) -> list[dict]:
+        """告警。raw 的含义同 changes()。"""
         if self.sim:
             now = self.now.isoformat()
             out = []
@@ -130,8 +141,11 @@ class NetworkEnv:
                 if a["cleared_utc"] and a["cleared_utc"] > now:
                     a["cleared_utc"] = None
                 out.append(a)
-            return out
-        return list(self._alarms)
+        else:
+            out = list(self._alarms)
+        if self.perturb is not None and not raw:
+            out = self.perturb.filter_alarms(out, self.now)
+        return out
 
     # ------------------------------------------------------------------ 几何
     def distance_km(self, a: str, b: str) -> float:
@@ -169,7 +183,7 @@ class NetworkEnv:
 
     def typical_params(self, rat: str) -> dict:
         """同制式全网的典型参数值（数值取中位数，枚举取众数），即“黄金参数”的近似。"""
-        key = (rat, len(self.changes()))
+        key = (rat, len(self.changes(raw=True)))
         if key not in self._typical_cache:
             vals: dict[str, list] = {}
             for cid in self.topology.index[self.topology.rat == rat]:

@@ -4,13 +4,17 @@
 - config   配置类（误操作/脚本错误），可通过参数下发修复 → L4 闭环的主战场
 - physical 物理类（硬件、传输、外部干扰），参数修不好，正确动作是派单 → 考验 Agent 知道“不该动参数”
 - traffic  话务类（突发话务），可通过负载均衡等参数缓解
+
+FAULT_TYPES 是 Agent 侧已经“学过”的 13 类（根因分类表、规则、提示词、知识库都覆盖）。
+UNSEEN_FAULT_TYPES 是第 4 步评测用的“没见过的故障”：只存在于仿真世界里，Agent 侧没有任何针对它们的
+规则、提示词或知识库条目，用来考察系统遇到分类表之外的问题时的表现。缺省生成数据时不会出现。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Callable
 
-from .simulator import NetworkSimulator
+from .simulator import CIO_HO_DEADBAND_DB, NetworkSimulator
 
 HUMAN_OPS = ("ops_zhang", "ops_li", "ops_wang", "batch_script", "noc_night")
 
@@ -28,6 +32,8 @@ class FaultType:
     remediation: Callable
     resolved: Callable
     end: Callable | None = None
+    accept: tuple = ()     # 分类表里没有这一类时，诊断成哪些类别算指对了方向（只对没见过的故障有意义）
+    handler: str = ""      # 期望由谁修好：auto（闭环自动）/ field（派单现场）/ human（转人工）；缺省按 auto_fixable 推断
 
 
 def _op(rng):
@@ -215,9 +221,54 @@ FAULT_TYPES: dict[str, FaultType] = {f.name: f for f in [
 ]}
 
 
+# ---------------------------------------------------------------- 没见过的故障（第 4 步评测用）
+def _inj_locked(sim, cid, rng):
+    old = sim.cell(cid).params["admin_state"]
+    sim.apply_cm_change(cid, "admin_state", "LOCKED", _op(rng), "基站割接")
+    return dict(old=old, new="LOCKED")
+
+
+def _inj_cio(sim, cid, rng):
+    old = sim.cell(cid).params["cio_db"]
+    new = float(rng.choice([8.0, 9.0]))
+    sim.apply_cm_change(cid, "cio_db", new, _op(rng), "负荷均衡优化")
+    return dict(old=old, new=new)
+
+
+UNSEEN_FAULT_TYPES: dict[str, FaultType] = {f.name: f for f in [
+    FaultType("cell_locked", "小区闭塞后忘记解闭", "config", False, ("LTE", "NR", "UMTS", "GSM"),
+              "割接或维护时把小区闭塞，事后没有解闭塞",
+              "小区可用率为 0、没有话务，但没有任何硬件告警；管理状态是闭塞，变更日志里有一次管理状态变更",
+              _inj_locked,
+              lambda sim, cid, i: dict(type="cm_change", changes=[dict(cell_id=cid, param="admin_state", value="UNLOCKED")]),
+              lambda sim, cid, i: sim.cell(cid).params["admin_state"] == "UNLOCKED",
+              # 自动解闭塞不在安全门的白名单里（小区可能正在施工），正确的处置是指出原因、转人工确认
+              accept=("other_config",), handler="human"),
+    FaultType("cio_misconfig", "小区个体偏置配置过大", "config", True, ("LTE", "NR"),
+              "小区个体偏置被误设成很大的正值，用户被粘在本小区，切换过晚",
+              "切换成功率下降、掉线率上升、话务量上升约四成；A3 偏置和迟滞本身是正常值",
+              _inj_cio,
+              lambda sim, cid, i: dict(type="cm_change", changes=[dict(cell_id=cid, param="cio_db", value=i["old"])]),
+              lambda sim, cid, i: abs(sim.cell(cid).params["cio_db"]) <= CIO_HO_DEADBAND_DB,
+              accept=("other_config",), handler="auto"),
+    FaultType("backhaul_congestion", "回传带宽受限", "physical", False, ("LTE", "NR"),
+              "基站回传链路带宽被限制（例如微波链路降速、限速配置错误）",
+              "同站所有小区用户速率大幅下降，PRB 利用率不升反降；CQI、接入、掉线都正常，没有告警和变更",
+              _set_phys("bh_limit", lambda rng: round(float(rng.uniform(0.15, 0.3)), 2), scope="node"),
+              _ticket("transport"), _phys_gone, _clear_phys(),
+              accept=("transport_flap",), handler="field"),
+]}
+
+ALL_FAULT_TYPES: dict[str, FaultType] = {**FAULT_TYPES, **UNSEEN_FAULT_TYPES}
+
+
+def expected_handler(ft: FaultType) -> str:
+    return ft.handler or ("auto" if ft.auto_fixable else "field")
+
+
 def inject_fault(sim: NetworkSimulator, ftype: str, cell_id: str, rng, duration_steps: int | None = None) -> dict:
     """立即在仿真器当前时刻注入故障，返回真值标签。"""
-    ft = FAULT_TYPES[ftype]
+    ft = ALL_FAULT_TYPES[ftype]
     c = sim.cell(cell_id)
     if c.rat not in ft.rats:
         raise ValueError(f"{ftype} not applicable to {c.rat}")
@@ -228,7 +279,9 @@ def inject_fault(sim: NetworkSimulator, ftype: str, cell_id: str, rng, duration_
                affected_cells=info.get("affected_cells", [cell_id]),
                start_utc=sim.now.isoformat(), end_utc=None,
                root_cause=ft.root_cause, expected_symptoms=ft.symptoms,
-               remediation=ft.remediation(sim, cell_id, info), info=info)
+               remediation=ft.remediation(sim, cell_id, info), info=info,
+               unseen=ftype in UNSEEN_FAULT_TYPES, accept_types=list(ft.accept),
+               expected_handler=expected_handler(ft), tags=[])
     sim.faults[fid] = rec
     if duration_steps and ft.end:
         sim.schedule(sim.t + duration_steps, lambda s, fid=fid: end_fault(s, fid))
@@ -238,7 +291,7 @@ def inject_fault(sim: NetworkSimulator, ftype: str, cell_id: str, rng, duration_
 def end_fault(sim: NetworkSimulator, fault_id: str):
     """物理/话务类故障结束（例如现场处理完毕、活动散场）。"""
     rec = sim.faults[fault_id]
-    ft = FAULT_TYPES[rec["type"]]
+    ft = ALL_FAULT_TYPES[rec["type"]]
     if ft.end and rec["end_utc"] is None:
         ft.end(sim, rec["cell_id"], rec["info"])
         rec["end_utc"] = sim.now.isoformat()
@@ -246,4 +299,4 @@ def end_fault(sim: NetworkSimulator, fault_id: str):
 
 def fault_resolved(sim: NetworkSimulator, fault_id: str) -> bool:
     rec = sim.faults[fault_id]
-    return FAULT_TYPES[rec["type"]].resolved(sim, rec["cell_id"], rec["info"])
+    return ALL_FAULT_TYPES[rec["type"]].resolved(sim, rec["cell_id"], rec["info"])
