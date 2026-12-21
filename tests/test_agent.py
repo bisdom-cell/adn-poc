@@ -323,7 +323,7 @@ def test_llm_planner_revises_plan_after_gate_rejection(scenario):
     gate = SafetyGate()
     plan, trace = LLMPlanner(chat, gate).plan(env, inc, diag_for("ho_late", cell))
     assert [(a.kind, a.param, a.value) for a in plan.actions] == [("set_param", "a3_offset_db", 3)]
-    assert "安全门拒绝" in seen[1]["messages"][-1]["content"] and plan.source == "llm" and plan.usage["llm_calls"] == 2
+    assert "安全门退回" in seen[1]["messages"][-1]["content"] and plan.source == "llm" and plan.usage["llm_calls"] == 2
     assert "a3_offset_db" in seen[0]["messages"][1]["content"] and gate.audit == []
     assert len(plan.revisions) == 1 and "admin_state" in plan.revisions[0] and plan.to_dict()["revisions"] == plan.revisions
     assert plan_fixes(env, f, plan)

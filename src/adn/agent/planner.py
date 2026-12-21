@@ -19,7 +19,8 @@ from ..params import PCI_MAX
 from ..render import compact, render_tool_result
 from .diagnoser import read_tools
 from .incidents import Incident
-from .prompts import PLANNER_SYSTEM, planner_user
+from ..flow import revisable_reason
+from .prompts import PLANNER_SYSTEM, PLANNER_SYSTEM_V2, planner_user
 from .schema import PLAN_TOOL, TICKET_TEAM, Action, Diagnosis, Plan, category_of, validate_plan
 
 PLAN_TOOLS = ("get_cell_info", "get_cm_changes", "check_param_baseline", "check_pci", "get_neighbor_analysis",
@@ -186,8 +187,12 @@ class TemplatePlanner:
 class LLMPlanner:
     name = "llm"
 
-    def __init__(self, chat: Callable[..., dict], gate=None, max_steps: int = 6, max_revisions: int = 2):
+    def __init__(self, chat: Callable[..., dict], gate=None, max_steps: int = 6, max_revisions: int = 2,
+                 version: int = 2):
+        """version=2（缺省，第 5 步）：安全门预检只把“改一下方案就能过”的问题退给模型修订；被策略拦下的动作
+        保留在方案里，由程序转人工（见 flow.route）。version=1 与第 4 步一致：任何拒绝都退给模型自己改。"""
         self.chat, self.gate, self.max_steps, self.max_revisions = chat, gate, max_steps, max_revisions
+        self.version = version
 
     def plan(self, env: NetworkEnv, inc: Incident, diag: Diagnosis, ev: dict | None = None) -> tuple[Plan, AgentTrace]:
         if diag.root_cause_type == "no_fault":
@@ -199,7 +204,16 @@ class LLMPlanner:
             if not ok:
                 return False, plan
             if self.gate is not None and len(rejected) < self.max_revisions:
-                bad = [v for v in self.gate.review(env, diag, plan, record=False) if v.decision == "reject"]
+                verdicts = self.gate.review(env, diag, plan, record=False)
+                if self.version >= 2:
+                    bad = [(v, revisable_reason(v)) for v in verdicts]
+                    bad = [(v, why) for v, why in bad if why]
+                    if bad:
+                        rejected.append("；".join(f"{v.action.describe()}：{why}" for v, why in bad))
+                        return False, ("安全门退回了以下动作，请只修订这些动作后重新提交（去掉或改正；其余动作不用动）："
+                                       + rejected[-1])
+                    return True, plan
+                bad = [v for v in verdicts if v.decision == "reject"]
                 if bad:
                     rejected.append("；".join(f"{v.action.describe()}：{v.reason}" for v in bad))
                     return False, "安全门拒绝了以下动作，请修订后重新提交：" + rejected[-1]
@@ -207,7 +221,8 @@ class LLMPlanner:
 
         facts = compact(planning_facts(env, diag, ev))
         trace = run_tool_loop(
-            self.chat, env, PLANNER_SYSTEM, planner_user(diag.to_dict(), facts), max_steps=self.max_steps,
+            self.chat, env, PLANNER_SYSTEM_V2 if self.version >= 2 else PLANNER_SYSTEM,
+            planner_user(diag.to_dict(), facts), max_steps=self.max_steps,
             tools=read_tools(PLAN_TOOLS) + [PLAN_TOOL], terminal={"submit_plan": submit},
             render=render_tool_result, force_final="submit_plan")
         plan = trace.result

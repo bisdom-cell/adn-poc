@@ -7,6 +7,10 @@
 4. 处置：逐个事件诊断、出方案、过安全门、执行。
 
 诊断和决策可以换成规则/模板或模型的任意组合，编排逻辑和安全门不变。
+
+第 5 步在流程上加了五处改动，各有一个开关（flow.FlowPolicy），缺省打开；全部关掉时与第 4 步逐条一致：
+一个事件可以拆成多个独立根因分别处置、被安全门拒绝后由程序决定转给谁、立案时参考本区域最近的处置记录、
+验证时不把动作之前就有的异常算作新增、转人工之后才看到新告警时重新诊断。
 """
 from __future__ import annotations
 
@@ -20,9 +24,10 @@ import pandas as pd
 from . import anomaly
 from .agent.evidence import collect_evidence
 from .agent.incidents import Incident, build_incidents
-from .agent.schema import Action, Diagnosis, Plan, category_of
+from .agent.schema import ROOT_CAUSES, Action, Diagnosis, Plan, category_of
 from .env import NetworkEnv
-from .safety import WRITE_KINDS, SafetyGate, Verdict
+from .flow import HUMAN_TEAM, FlowPolicy, route
+from .safety import FLAP_ALARM, HARD_ALARMS, WRITE_KINDS, SafetyGate, Verdict
 from .tools import call_tool
 
 ACTIVE = ("observing", "ticketed", "pending_approval", "deferred")
@@ -63,6 +68,14 @@ class Case:
     merged_into: str | None = None
     reviewed: set[str] = field(default_factory=set)      # 已经因为退单或处理无效转过人工的工单
     traces: dict = field(default_factory=dict)
+    # ---- 第 5 步新增
+    scope: set[str] | None = None                        # 本案负责的小区；None 表示事件里的全部小区（一个事件只有一个根因时）
+    sibling_of: str | None = None                        # 同一个事件拆出来的第 2、3 个根因：主案的编号
+    pre_existing: set[tuple] = field(default_factory=set)  # 立案时周边已经存在、不属于本案的异常 (小区, KPI)
+    seen_alarms: set[tuple] = field(default_factory=set)   # 诊断时已经看得到的告警特征
+    rediagnosed: int = 0                                 # 因为迟到的告警重新诊断过几次
+    previous: list[dict] = field(default_factory=list)   # 被重新诊断替换掉的旧结论
+    fixed_at: pd.Timestamp | None = None                 # 问题实际被处理掉的时刻（处置记录里用）
 
     def log(self, now: pd.Timestamp, event: str, detail: str = ""):
         self.events.append(dict(time_utc=now.isoformat(), event=event, detail=detail))
@@ -74,15 +87,20 @@ class Case:
             plan=self.plan.to_dict() if self.plan else None, verdicts=[v.to_dict() for v in self.verdicts],
             state=self.state, outcome=self.outcome, opened_at=iso(self.opened_at), acted_at=iso(self.acted_at),
             closed_at=iso(self.closed_at), executed=self.executed, tickets=self.tickets, merged_into=self.merged_into,
-            events=self.events)
+            events=self.events,
+            **({"sibling_of": self.sibling_of} if self.sibling_of else {}),
+            **({"scope": sorted(self.scope)} if self.scope is not None else {}),
+            **({"previous_diagnoses": self.previous} if self.previous else {}))
 
 
 class ClosedLoop:
     def __init__(self, env: NetworkEnv, diagnoser, planner, gate: SafetyGate | None = None,
-                 config: LoopConfig | None = None, log: Callable[[str], None] | None = None):
+                 config: LoopConfig | None = None, log: Callable[[str], None] | None = None,
+                 flow: FlowPolicy | None = None):
         self.env, self.diagnoser, self.planner = env, diagnoser, planner
         self.gate = gate or SafetyGate()
         self.cfg = config or LoopConfig()
+        self.flow = flow or FlowPolicy()
         self.cases: list[Case] = []
         self.cycles: list[dict] = []
         self._fixed_at: dict[str, pd.Timestamp] = {}     # 小区 -> 最近一次修复时间
@@ -109,6 +127,8 @@ class ClosedLoop:
         self._verify(summary)
         self._check_tickets(summary)
         self._retry_deferred()
+        if self.flow.late_alarm_rediagnosis:
+            self._recheck_alarms(summary)
         growth: set[str] = set()
         incidents = self._detect(growth)
         summary["n_degraded_incidents"] = len(incidents)
@@ -157,7 +177,7 @@ class ClosedLoop:
         env, now = self.env, self.env.now
 
         def diagnose(inc: Incident):
-            ev = collect_evidence(env, inc)
+            ev = collect_evidence(env, inc, history_fn=self._history if self.flow.reopen_history else None)
             diag, trace = self.diagnoser.diagnose(env, inc, ev)
             return inc, ev, diag, trace
 
@@ -168,22 +188,69 @@ class ClosedLoop:
             results = [diagnose(i) for i in incidents]
 
         for inc, ev, diag, trace in results:
-            case = Case(f"C{len(self.cases) + 1:03d}", inc, ev, diag, opened_at=now,
-                        watch=set(inc.cell_ids) | ({diag.root_cause_cell} if env.has_cell(diag.root_cause_cell) else set()))
-            case.traces["diagnose"] = trace
-            self.cases.append(case)
-            summary["opened"].append(case.case_id)
-            case.log(now, "detected", f"{inc.rat}，{len(inc.cells)} 个小区劣化，窗口 {inc.window_hours:g} 小时，最严重 {inc.cell_ids[0]}")
-            case.log(now, "diagnosed", f"{diag.root_cause_type} @ {diag.root_cause_cell or '-'}，置信度 {diag.confidence}：{diag.summary}")
-            self._say(now, f"{case.case_id} {inc.incident_id}：{len(inc.cells)} 个 {inc.rat} 小区劣化 → 诊断 "
-                           f"{diag.root_cause_type} @ {diag.root_cause_cell or '-'}（置信度 {diag.confidence}）")
-            if self._already_handled(case):
-                continue
-            plan, ptrace = self.planner.plan(env, inc, diag, ev)
-            case.plan, case.traces["plan"] = plan, ptrace
-            case.log(now, "planned", "；".join(a.describe() for a in plan.actions) or "不操作")
-            case.verdicts = self.gate.review(env, diag, plan)
-            self._act(case)
+            # 一个事件里的每个独立根因各立一个案：各出各的方案，各过各的安全门，各自验证
+            findings = diag.findings() if self.flow.multi_cause else [diag]
+            scopes = self._scopes(inc, findings) if len(findings) > 1 else [None]
+            opened: list[Case] = []
+            for k, (d, scope) in enumerate(zip(findings, scopes)):
+                cells = set(inc.cell_ids) if scope is None else set(scope)
+                case = Case(f"C{len(self.cases) + 1:03d}", inc, ev, d, opened_at=now, scope=scope,
+                            watch=cells | ({d.root_cause_cell} if env.has_cell(d.root_cause_cell) else set()))
+                if k == 0:
+                    case.traces["diagnose"] = trace
+                else:
+                    case.sibling_of = opened[0].case_id
+                self.cases.append(case)
+                opened.append(case)
+                summary["opened"].append(case.case_id)
+                if k == 0:
+                    case.log(now, "detected", f"{inc.rat}，{len(inc.cells)} 个小区劣化，窗口 {inc.window_hours:g} 小时，最严重 {inc.cell_ids[0]}")
+                else:
+                    case.log(now, "detected", f"事件 {inc.incident_id} 里的第 {k + 1} 个独立根因（主案 {opened[0].case_id}），"
+                                              f"涉及 {len(cells)} 个小区：{'、'.join(sorted(cells)[:6])}")
+                case.log(now, "diagnosed", f"{d.root_cause_type} @ {d.root_cause_cell or '-'}，置信度 {d.confidence}：{d.summary}")
+                if k == 0:
+                    self._say(now, f"{case.case_id} {inc.incident_id}：{len(inc.cells)} 个 {inc.rat} 小区劣化 → 诊断 "
+                                   f"{d.root_cause_type} @ {d.root_cause_cell or '-'}（置信度 {d.confidence}）")
+                else:
+                    self._say(now, f"{case.case_id} {inc.incident_id} 的第 {k + 1} 个独立根因 → 诊断 "
+                                   f"{d.root_cause_type} @ {d.root_cause_cell or '-'}（置信度 {d.confidence}）")
+            for case in opened:
+                d = case.diagnosis
+                if self.flow.verify_snapshot:
+                    case.pre_existing = self._snapshot(case)
+                if self.flow.late_alarm_rediagnosis:
+                    case.seen_alarms = self._alarm_signature(case)
+                if self._already_handled(case):
+                    continue
+                plan, ptrace = self.planner.plan(env, inc, d, ev)
+                case.plan, case.traces["plan"] = plan, ptrace
+                case.log(now, "planned", "；".join(a.describe() for a in plan.actions) or "不操作")
+                case.verdicts = self.gate.review(env, d, plan)
+                self._act(case)
+
+    def _scopes(self, inc: Incident, findings: list[Diagnosis]) -> list[set[str]]:
+        """事件里有多个根因时，每个根因负责哪些小区（验证时各看各的）。
+
+        后面的根因先划：它自己的根因小区加上它声明波及的小区；主根因拿剩下的全部。
+        划不出来（根因小区不在事件里、也没有声明波及小区）时退回到同站的小区，再不行就看整个事件。
+        """
+        topo = self.env.topology
+        cells = set(inc.cell_ids)
+        out: list[set[str]] = [set() for _ in findings]
+        taken: set[str] = set()
+        for k in range(1, len(findings)):
+            d = findings[k]
+            out[k] = (({d.root_cause_cell} | set(d.victim_cells)) & cells) - taken
+            taken |= out[k]
+        out[0] = cells - taken
+        for k, d in enumerate(findings):
+            if not out[k] and self.env.has_cell(d.root_cause_cell):
+                site = topo.loc[d.root_cause_cell].site_id
+                out[k] = {c for c in cells if topo.loc[c].site_id == site}
+            if not out[k]:
+                out[k] = set(cells)
+        return out
 
     def _already_handled(self, case: Case) -> bool:
         """同一个根因已经有在办的事件，或者刚刚修复过：不重复处置。"""
@@ -219,6 +286,59 @@ class ClosedLoop:
         return False
 
     def _act(self, case: Case):
+        if self.flow.program_routing:
+            self._act_routed(case)
+        else:
+            self._act_legacy(case)
+
+    def _act_routed(self, case: Case):
+        """第 5 步：审核之后做什么、转给谁，由 flow.route 决定（确定性，离线评测用的是同一个函数）。"""
+        env, now = self.env, self.env.now
+        for v in case.verdicts:
+            if v.decision != "approve":
+                case.log(now, "gate_" + v.decision, f"{v.action.describe()}：{v.reason}")
+                self._say(now, f"{case.case_id} 安全门{ {'reject': '拒绝', 'needs_approval': '要求人工批准', 'defer': '推迟'}[v.decision] }："
+                               f"{v.action.describe()}（{v.reason}）")
+        todo = route(case.diagnosis, case.plan, case.verdicts, site_of=env.site_key)
+        for note in todo.notes:
+            case.log(now, "rerouted", note)
+            self._say(now, f"{case.case_id} 程序改派：{note}")
+        if todo.kind == "none":
+            case.state, case.outcome, case.closed_at = "no_action", "no_fault", now
+            until = now + pd.Timedelta(hours=self.cfg.quiet_hours)
+            for c in case.watch:
+                self._quiet_until[c] = until
+            case.log(now, "closed", "无需处置")
+            return
+        if todo.kind == "execute":
+            for a in todo.writes:
+                self._execute(case, a)
+            if any(e["ok"] for e in case.executed):
+                case.state, case.acted_at = "observing", now
+                self._say(now, f"{case.case_id} 已下发：" + "；".join(e["action"] for e in case.executed if e["ok"]))
+            else:
+                self._escalate(case, "下发失败：" + "；".join(e["detail"] for e in case.executed))
+        elif todo.kind == "deferred":
+            case.state = "deferred"
+        elif todo.kind == "pending_approval":
+            case.state = "pending_approval"
+            case.log(now, "pending_approval", "等待人工批准")
+        for a in todo.tickets:
+            self._execute(case, a)
+        for tid in todo.existing:
+            if tid not in case.tickets:
+                case.tickets.append(tid)
+        if todo.escalate:
+            self._escalate(case, todo.escalate)
+        if case.state == "new":
+            if case.tickets:
+                case.state = "ticketed"
+                case.outcome = case.outcome or "ticketed"
+                self._say(now, f"{case.case_id} 已派单 {', '.join(case.tickets)}")
+            else:
+                self._escalate(case, "方案里没有可执行的动作")
+
+    def _act_legacy(self, case: Case):
         env, now = self.env, self.env.now
         writes = [v for v in case.verdicts if v.action.kind in WRITE_KINDS]
         tickets = [v for v in case.verdicts if v.action.kind == "create_ticket"]
@@ -293,7 +413,27 @@ class ClosedLoop:
         """转人工：派单给优化团队，事件保持在办直到网络恢复。"""
         env, now = self.env, self.env.now
         cell = case.diagnosis.root_cause_cell if env.has_cell(case.diagnosis.root_cause_cell) else case.incident.cell_ids[0]
-        summary = f"{why}。自动诊断：{case.diagnosis.root_cause_type}，{case.diagnosis.summary}"[:400]
+        if self.flow.program_routing:
+            # 同一时刻、同一个站已经开了人工单（方案里自带的，或者同一事件的另一个根因刚开的）：并到那张单上，不重复开
+            topo = env.topology
+            site, rat = topo.loc[cell].site_id, topo.loc[cell].rat
+            same = next((t for t in env.tickets if t["team"] == HUMAN_TEAM and t["status"] == "open"
+                         and t["time_utc"] == now.isoformat() and topo.loc[t["cell_id"]].site_id == site
+                         and topo.loc[t["cell_id"]].rat == rat), None)
+            d = case.diagnosis
+            writes = "；".join(a.describe() for a in case.plan.actions if a.kind in WRITE_KINDS) if case.plan else ""
+            summary = (f"{why}。自动诊断：{d.root_cause_type} @ {d.root_cause_cell or '-'}，置信度 {d.confidence}，{d.summary}"
+                       + (f"。原方案：{writes}" if writes and writes not in why else ""))[:600]
+            if same is not None:
+                same.setdefault("notes", []).append(f"{case.case_id}：{summary}")
+                if same["ticket_id"] not in case.tickets:
+                    case.tickets.append(same["ticket_id"])
+                case.state, case.outcome = "ticketed", case.outcome or "escalated"
+                case.log(now, "escalated", f"{why}（并入同一时刻已开的人工单 {same['ticket_id']}）")
+                self._say(now, f"{case.case_id} 转人工（并入 {same['ticket_id']}）：{why}")
+                return
+        else:
+            summary = f"{why}。自动诊断：{case.diagnosis.root_cause_type}，{case.diagnosis.summary}"[:400]
         r = call_tool(env, "create_ticket", dict(cell_id=cell, team="optimization", summary=summary,
                                                  evidence="；".join(case.diagnosis.evidence[:3])))
         if "ticket" in r:
@@ -310,12 +450,8 @@ class ClosedLoop:
         周边小区只看业务质量类指标有没有被带坏，负荷上升是负载均衡的正常结果。
         """
         env = self.env
-        before = {(c, k): min(abs(v["z"]), 30.0) for c, kp in case.incident.anomalies.items() for k, v in kp.items()
-                  if not (k == "users" and v["current"] > v["baseline"])}
-        root = case.diagnosis.root_cause_cell
-        watch = set(case.incident.cell_ids)
-        if env.has_cell(root):
-            watch |= {root} | {r["cell_id"] for r in env.nearby_cells(root, 6)}
+        before = self._before(case)
+        watch = self._assess_cells(case)
         tab = anomaly.detect(env.pm, env.now, window_hours, cells=sorted(watch), all_rows=True)
         rows = {(r.cell_id, r.kpi): r for r in tab.itertuples()}
         still = recovered = nodata = 0
@@ -333,8 +469,9 @@ class ClosedLoop:
                 score_after += min(abs(r.z), 30.0)
             else:
                 recovered += 1
+        # 立案时周边就已经存在的异常（别的事件、同一事件的另一个根因）不算这次处置带来的“新增”
         score_new = sum(min(abs(r.z), 30.0) for key, r in rows.items()
-                        if r.hit and key not in before and r.kpi in SERVICE_KPIS)
+                        if r.hit and key not in before and key not in case.pre_existing and r.kpi in SERVICE_KPIS)
         coverage = (still + recovered) / max(1, len(before))
         if before and coverage < self.cfg.min_coverage:
             verdict = "inconclusive"
@@ -350,7 +487,31 @@ class ClosedLoop:
                     score_before=round(score_before, 1), score_after=round(score_after, 1), score_new=round(score_new, 1),
                     still_cells=sorted(still_cells))
 
+    def _before(self, case: Case) -> dict[tuple, float]:
+        """立案时本案负责的那些（小区, KPI）异常及其严重度。"""
+        return {(c, k): min(abs(v["z"]), 30.0) for c, kp in case.incident.anomalies.items() for k, v in kp.items()
+                if (case.scope is None or c in case.scope) and not (k == "users" and v["current"] > v["baseline"])}
+
+    def _assess_cells(self, case: Case) -> set[str]:
+        """验证时要看的小区：本案负责的小区，加上根因小区和它周边的 6 个小区。"""
+        env, root = self.env, case.diagnosis.root_cause_cell
+        watch = set(case.incident.cell_ids) if case.scope is None else set(case.scope)
+        if env.has_cell(root):
+            watch |= {root} | {r["cell_id"] for r in env.nearby_cells(root, 6)}
+        return watch
+
+    def _snapshot(self, case: Case) -> set[tuple]:
+        """立案这一刻，验证范围里已经存在、但不属于本案的异常。"""
+        env = self.env
+        cells = sorted(self._assess_cells(case))
+        keys: set[tuple] = set()
+        for w in self.cfg.windows:
+            tab = anomaly.detect(env.pm, env.now, w, cells=cells)
+            keys |= {(r.cell_id, r.kpi) for r in tab.itertuples()}
+        return keys - set(self._before(case))
+
     def _mark_fixed(self, case: Case, when: pd.Timestamp):
+        case.fixed_at = when
         for c in case.watch:
             self._fixed_at[c] = when
 
@@ -476,6 +637,151 @@ class ClosedLoop:
                 case.state = "new"
                 self._act(case)
 
+    # ------------------------------------------------------------------ 第 5 步：处置记录、迟到的告警
+    def _history(self, area: set[str]) -> list[dict]:
+        """本区域最近的处置记录，交给诊断 Agent 参考。只用闭环自己的案卷和工单系统里的状态，不含任何真值。"""
+        env, now = self.env, self.env.now
+        since = now - pd.Timedelta(hours=self.flow.history_hours)
+        by_id = {t["ticket_id"]: t for t in env.tickets}
+        iso = lambda t: t.isoformat() if t is not None else None  # noqa: E731
+        out = []
+        for c in self.cases:
+            if c.state == "merged" or c.outcome == "already_fixed":
+                continue
+            if (c.closed_at or now) < since:
+                continue
+            d = c.diagnosis
+            cells = (set(c.incident.cell_ids) if c.scope is None else set(c.scope)) | \
+                    ({d.root_cause_cell} if env.has_cell(d.root_cause_cell) else set())
+            if not cells & area:
+                continue
+            tickets = [dict(ticket_id=t, team=by_id[t]["team"], status=by_id[t]["status"], done_utc=by_id[t].get("done_utc"),
+                            feedback=by_id[t].get("feedback")) for t in dict.fromkeys(c.tickets) if t in by_id]
+            acts = [dict(time_utc=iso(c.acted_at or c.opened_at), text=e["action"], ok=e["ok"])
+                    for e in c.executed if e["kind"] in WRITE_KINDS]
+            closed = f"{c.closed_at:%m-%d %H:%M} " if c.closed_at is not None else ""
+            last_close = next((e["detail"] for e in reversed(c.events) if e["event"] == "closed"), "")
+            if c.state == "observing":
+                status = "已下发，正在观察效果"
+            elif c.state == "resolved":
+                status = f"{closed}验证通过，KPI 已恢复"
+            elif c.state == "closed":
+                status = f"{closed}关闭：{last_close}"
+            elif c.state == "no_action":
+                status = "当时判为无需处置"
+            elif c.outcome == "rolled_back":
+                status = "下发后验证无效，已回滚并转人工，仍在处理"
+            elif c.outcome == "partial":
+                status = "下发后没有完全恢复，变更保留，已转人工，仍在处理"
+            elif c.state in ("pending_approval", "deferred"):
+                status = "方案等待批准或推迟执行"
+            else:
+                status = "仍在处理"
+            fixed = c.fixed_at if c.state in ("resolved", "closed") else None
+            out.append(dict(case_id=c.case_id, opened_utc=iso(c.opened_at),
+                            diagnosis=dict(type=d.root_cause_type, name=ROOT_CAUSES.get(d.root_cause_type, (d.root_cause_type,))[0],
+                                           cell=d.root_cause_cell, confidence=d.confidence),
+                            actions=acts, tickets=tickets, state=c.state, status_text=status, fixed_utc=iso(fixed)))
+        return out[-6:]
+
+    def _alarm_signature(self, case: Case) -> set[tuple]:
+        """本案所在站点现在能看到的诊断类告警特征：活动的硬件告警 (小区, 类型)，以及传输告警是否已经成串。"""
+        env, topo = self.env, self.env.topology
+        root = case.diagnosis.root_cause_cell
+        cells = set(case.incident.cell_ids) | ({root} if env.has_cell(root) else set())
+        sites = {(topo.loc[c].site_id, topo.loc[c].rat) for c in cells}
+        since = (env.now - pd.Timedelta(hours=24)).isoformat()
+        sig: set[tuple] = set()
+        flaps: dict[tuple, int] = {}
+        for a in env.alarms():
+            key = (topo.loc[a["cell_id"]].site_id, topo.loc[a["cell_id"]].rat)
+            if key not in sites:
+                continue
+            if a["alarm_type"] in HARD_ALARMS and not a.get("cleared_utc"):
+                sig.add((a["cell_id"], a["alarm_type"]))
+            elif a["alarm_type"] == FLAP_ALARM and a["raised_utc"] >= since:
+                flaps[key] = flaps.get(key, 0) + 1
+        sig |= {(f"{site}/{rat}", FLAP_ALARM) for (site, rat), n in flaps.items() if n >= 5}
+        return sig
+
+    def _refresh_incident(self, case: Case) -> Incident | None:
+        """用现在的数据重新生成本案的事件（小区范围不变），重新诊断时用。这些小区已经没有异常时返回 None。"""
+        keep = set(case.incident.cell_ids)
+        others = set(self.env.cell_ids()) - keep
+        for w in dict.fromkeys((case.incident.window_hours, *self.cfg.windows)):
+            incs = build_incidents(self.env, w, exclude_cells=others)
+            if incs:
+                inc = max(incs, key=lambda i: len(i.cells))
+                inc.incident_id = case.incident.incident_id + "R"
+                return inc
+        return None
+
+    def _recheck_alarms(self, summary: dict):
+        """已经转给人工、还在排队的事件：之后才看到新的硬件或传输告警（告警迟到、故障升级）时，重新诊断一次。
+
+        新结论和原来不同、并且是一个确定的根因时，按新结论重新出方案、过安全门、处置（通常是改派给对口的专业团队），
+        原来的人工单上记一笔。每个事件最多重新诊断 flow.max_rediagnoses 次。
+        """
+        env, now = self.env, self.env.now
+        by_id = {t["ticket_id"]: t for t in env.tickets}
+        for case in list(self.cases):
+            if case.state != "ticketed" or case.rediagnosed >= self.flow.max_rediagnoses or not case.tickets:
+                continue
+            last = by_id.get(case.tickets[-1])
+            if last is None or last["team"] != HUMAN_TEAM or last["status"] != "open":
+                continue
+            new = self._alarm_signature(case) - case.seen_alarms
+            if not new:
+                continue
+            case.seen_alarms |= new
+            case.rediagnosed += 1
+            what = "、".join(sorted(f"{c} {t}" for c, t in new))
+            inc = self._refresh_incident(case)
+            if inc is None:
+                case.log(now, "rechecked", f"立案之后出现了新的告警（{what}），但这些小区现在已经没有异常，不重新诊断")
+                continue
+            ev = collect_evidence(env, inc, history_fn=self._history if self.flow.reopen_history else None)
+            diag, trace = self.diagnoser.diagnose(env, inc, ev)
+            old = case.diagnosis
+            case.traces["rediagnose"] = trace
+            same = (diag.root_cause_type, diag.root_cause_cell) == (old.root_cause_type, old.root_cause_cell)
+            if same or diag.root_cause_type in ("unknown", "no_fault"):
+                case.log(now, "rechecked", f"立案之后出现了新的告警（{what}），重新诊断的结论是 {diag.root_cause_type} @ "
+                                           f"{diag.root_cause_cell or '-'}（置信度 {diag.confidence}），不改变处置，继续等人工")
+                self._say(now, f"{case.case_id} 出现新告警后重新诊断，结论不变")
+                old.usage = _add_usage(old.usage, diag.usage)
+                continue
+            diag.others = []            # 重新诊断只更新本案的结论
+            diag.usage = _add_usage(old.usage, diag.usage)
+            case.previous.append(dict(time_utc=now.isoformat(), type=old.root_cause_type, cell=old.root_cause_cell,
+                                      confidence=old.confidence, summary=old.summary))
+            case.incident, case.evidence, case.diagnosis = inc, ev, diag
+            if env.has_cell(diag.root_cause_cell):
+                case.watch.add(diag.root_cause_cell)
+            case.log(now, "rediagnosed", f"立案之后出现了新的告警（{what}）。重新诊断：{diag.root_cause_type} @ "
+                                         f"{diag.root_cause_cell or '-'}，置信度 {diag.confidence}：{diag.summary}"
+                                         f"（原结论 {old.root_cause_type} @ {old.root_cause_cell or '-'}）")
+            self._say(now, f"{case.case_id} 出现新告警（{what}），重新诊断为 {diag.root_cause_type} @ {diag.root_cause_cell or '-'}")
+            summary.setdefault("rediagnosed", []).append(case.case_id)
+            waiting = list(case.tickets)
+            case.state = "new"
+            if self._already_handled(case):
+                continue
+            plan, ptrace = self.planner.plan(env, inc, diag, ev)
+            if case.plan is not None:
+                plan.usage = _add_usage(case.plan.usage, plan.usage)
+            case.plan, case.traces["replan"] = plan, ptrace
+            case.log(now, "planned", "；".join(a.describe() for a in plan.actions) or "不操作")
+            case.verdicts = self.gate.review(env, diag, plan)
+            self._act(case)
+            if case.state == "no_action":      # 新结论是无需处置：人工单还开着，保持在办
+                case.state, case.closed_at = "ticketed", None
+            new_tickets = [t for t in case.tickets if t not in waiting]
+            for tid in waiting:
+                if tid in by_id and by_id[tid]["status"] == "open" and new_tickets:
+                    by_id[tid].setdefault("notes", []).append(
+                        f"{now:%m-%d %H:%M} 出现新告警后重新诊断为 {diag.root_cause_type}，已另派 {', '.join(new_tickets)}")
+
     def approve(self, case_id: str) -> bool:
         """人工批准一个等待批准的事件（L3 模式），立即执行其中的写操作。"""
         case = next((c for c in self.cases if c.case_id == case_id and c.state == "pending_approval"), None)
@@ -504,4 +810,13 @@ class ClosedLoop:
             states[c.state] = states.get(c.state, 0) + 1
         return dict(now_utc=self.env.now.isoformat(), n_cases=len(self.cases), states=states,
                     cases=[c.to_dict() for c in self.cases], cycles=self.cycles, tickets=self.env.tickets,
-                    audit=self.gate.audit, llm_usage=self.usage())
+                    audit=self.gate.audit, llm_usage=self.usage(),
+                    **({"flow": self.flow.to_dict()} if self.flow.any() else {}))
+
+
+def _add_usage(a: dict | None, b: dict | None) -> dict:
+    out = dict(a or {})
+    for k, v in (b or {}).items():
+        if isinstance(v, (int, float)):
+            out[k] = out.get(k, 0) + v
+    return out

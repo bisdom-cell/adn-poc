@@ -48,6 +48,16 @@ DIAGNOSER_SYSTEM = f"""你是无线网络优化专家，负责对一个“KPI �
 置信度会决定系统是否自动下发，不要虚高。"""
 
 
+# ---- 第 5 步的提示词：在第 4 步的基础上补充三条。第 4 步的原文保持不动，--compat step4 时原样使用
+_V2_PITFALLS = """10. 一个事件里可能叠着两个互不相关的故障，例如同站一个小区的参数被改错，另一个小区的天馈有故障。判断标准：主根因解释不了另一部分小区的症状或起始时间，而那部分小区有它自己的直接证据（自己的告警、自己的变更记录、自己的参数异常或话务突变）。这时主根因照常填，另一个填进 additional_root_causes，并用 victim_cells 说明各自波及哪些小区。只是被主根因波及的小区不要另报根因；没有直接证据、只是“可能还有别的问题”的，不要报。
+11. 证据里如果有【本区域最近的处置记录】，那是系统自己的工单和下发记录。已经处理完成的故障，只有在处理完成之后的数据里仍然有它的直接证据时，才能再次作为根因；处理完成之前的数据反映的是当时的故障，不能拿来解释现在的劣化。自己调用工具时，对比窗口不要跨过处理完成的时刻。上一次的工单被专业团队退回，或者处理完成后网络没有恢复，说明上一次的结论很可能不对，要换一个方向。正在处理中的故障不需要重复上报，除非本事件有它解释不了的症状。
+12. 根因是某一次配置变更造成的时候，把那一次变更填进 suspect_change（小区、参数名、时间照抄变更日志）。系统据此允许把这一次变更原样回退。"""
+
+_V2_ANCHOR = "\n\n## 置信度怎么给"
+assert DIAGNOSER_SYSTEM.count(_V2_ANCHOR) == 1
+DIAGNOSER_SYSTEM_V2 = DIAGNOSER_SYSTEM.replace(_V2_ANCHOR, "\n" + _V2_PITFALLS + _V2_ANCHOR)
+
+
 PLANNER_SYSTEM = f"""你是无线网络优化的决策专家。根因分析已经完成，你要给出处置方案，并调用 submit_plan 提交。
 
 ## 原则
@@ -76,6 +86,17 @@ PLANNER_SYSTEM = f"""你是无线网络优化的决策专家。根因分析已�
 派单的 summary 要写清楚哪个站或小区、什么问题、关键证据，让接单的人不用再查一遍。"""
 
 
+_P5_OLD = ("5. 方案会经过确定性的安全门审核（参数白名单、取值范围、步长、影响范围、证据门槛）。"
+           "被拒绝时按拒绝原因修订后重新提交；确实无法自动处理时改为派单给 optimization。")
+_P5_NEW = """5. 方案会经过确定性的安全门审核。取值、步长、目标小区这类问题会退回给你修订。被策略拦下的动作（例如本站有硬件告警、置信度不够、参数不在白名单）不会退回给你：系统会自动转给网优人工，并附上你的方案和拦截原因。所以你只需要给出正确的处置，不要为了绕开拦截而改派别的团队，也不要因为担心被拦而放弃正确的修复动作。
+6. 派单给哪个团队由诊断类别决定：物理类按下表派给对口团队；其余情况需要人工时一律派给 optimization。不要为诊断结论里判定为“与本次无关”的告警派单。
+7. 只处置这一条诊断结论指出的根因。事件里如果还有别的问题，会有各自的诊断结论分别处置，不要顺手处理。"""
+_ROW_OLD = "| other_config | set_param，把那一次变更回退到变更前的旧值 |"
+_ROW_NEW = _ROW_OLD + "\n| 其他配置类诊断，并且诊断结论里写明了“肇事变更” | 也可以 set_param 把那一次变更回退到变更前的旧值，即使这个参数不在上面的标准动作里 |"
+assert PLANNER_SYSTEM.count(_P5_OLD) == 1 and PLANNER_SYSTEM.count(_ROW_OLD) == 1
+PLANNER_SYSTEM_V2 = PLANNER_SYSTEM.replace(_P5_OLD, _P5_NEW).replace(_ROW_OLD, _ROW_NEW)
+
+
 def _section(title: str, body: str) -> str:
     return f"【{title}】\n{body if body.strip() else '无'}"
 
@@ -97,9 +118,39 @@ def render_cells(ev: dict) -> str:
     return out
 
 
+def render_history(ev: dict) -> str:
+    """本区域最近的处置记录（闭环自己的工单和下发记录，不含任何真值）。没有记录时返回空串，不出现这一节。"""
+    hist = ev.get("history") or []
+    if not hist:
+        return ""
+    lines = []
+    for h in hist:
+        d = h["diagnosis"]
+        parts = [f"{h['case_id']}（{short_time(h['opened_utc'])} 立案）：诊断 {d['name']}（{d['type']}）@ {d['cell'] or '-'}，"
+                 f"置信度 {d['confidence']}"]
+        for a in h.get("actions") or []:
+            parts.append(f"{short_time(a['time_utc'])} {'下发' if a['ok'] else '下发失败'}：{a['text']}")
+        for t in h.get("tickets") or []:
+            st = {"open": "处理中", "work_done": f"{short_time(t['done_utc'])} 反馈已处理完成" if t.get("done_utc") else "已处理完成",
+                  "returned": f"{short_time(t['done_utc']) if t.get('done_utc') else ''} 被退回（{t.get('feedback') or '不是本专业的问题'}）",
+                  "closed": "已关闭"}.get(t["status"], t["status"])
+            parts.append(f"工单 {t['ticket_id']} 派给 {t['team']}，{st}")
+        parts.append(h["status_text"])
+        lines.append("- " + "；".join(p for p in parts if p))
+    out = "\n".join(lines)
+    post = ev.get("post_fix") or {}
+    if post.get("cells"):
+        out += (f"\n最近一次处理完成（{short_time(post['since_utc'])}）之后的 KPI，只统计这之后的 {num(float(post['hours']))} 小时（基线→当前）：\n"
+                + "\n".join(f"{r['cell_id']}: {pair_text(r['current'], r['baseline'])}" for r in post["cells"]))
+    return _section("本区域最近的处置记录（系统自己的工单和下发记录）", out)
+
+
 def render_brief(ev: dict) -> str:
     """只有范围和劣化小区清单，供自主模式使用。"""
-    return "\n\n".join([render_scope(ev), _section("劣化小区（按严重度排序）", render_cells(ev))])
+    parts = [render_scope(ev), _section("劣化小区（按严重度排序）", render_cells(ev))]
+    if render_history(ev):
+        parts.append(render_history(ev))
+    return "\n\n".join(parts)
 
 
 def render_evidence(ev: dict) -> str:
@@ -133,6 +184,8 @@ def render_evidence(ev: dict) -> str:
     parts.append(_section("邻区缺口（规划上最该配置的前 6 个邻区里没有配置的）", "\n".join(gaps)))
     parts.append(_section("更远范围内下倾角明显偏小的小区（越区覆盖可以干扰到两三圈之外）",
                           table(ev["far_overshooters"]) if ev.get("far_overshooters") else ""))
+    if render_history(ev):
+        parts.append(render_history(ev))
     return "\n\n".join(parts)
 
 
@@ -146,6 +199,9 @@ def diagnoser_user(ev: dict, mode: str) -> str:
 def planner_user(diag: dict, facts: str) -> str:
     ev = "\n".join(f"- {e}" for e in diag.get("evidence", []))
     name = ROOT_CAUSES.get(diag["root_cause_type"], ("?",))[0]
+    c = diag.get("cited_change")
+    cited = (f"肇事变更：{c['time_utc']} {c['cell_id']} 的 {c['param']} 由 {c.get('old')} 改为 {c.get('new')}"
+             f"（已在变更日志里核对）\n") if c else ""
     return (f"## 诊断结论\n根因类别：{diag['root_cause_type']}（{name}）\n根因小区：{diag['root_cause_cell'] or '无'}\n"
-            f"置信度：{diag['confidence']}\n结论：{diag.get('summary', '')}\n证据：\n{ev}\n\n"
+            f"置信度：{diag['confidence']}\n结论：{diag.get('summary', '')}\n{cited}证据：\n{ev}\n\n"
             f"## 相关事实\n{facts}\n\n请调用 submit_plan 提交处置方案。")

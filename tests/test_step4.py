@@ -178,8 +178,10 @@ def test_standing_minor_alarm_blocks_writes_unless_the_policy_opts_in():
     diag = Diagnosis("INC-T", "other_config", cell, 0.9, ["个体偏置被改大", "劣化时间吻合"])
     plan = Plan("INC-T", [Action("set_param", cell, param="cio_db", value=f["info"]["old"])])
 
-    def review(**policy):
-        v = SafetyGate(SafetyPolicy(**policy)).review(env, diag, plan, record=False)[0]
+    def review(make=SafetyPolicy.step4, **policy):
+        # 这个测试描述的是第 4 步的安全门（SafetyPolicy.step4）。第 5 步起，原样回退近期变更时
+        # 同站别的小区的告警不再阻止，见本测试末尾和 tests/test_step5.py
+        v = SafetyGate(make(**policy)).review(env, diag, plan, record=False)[0]
         return v.decision, next(c for c in v.checks if c["name"] == "本站没有硬件或传输告警")
 
     assert review()[0] == "approve"
@@ -198,6 +200,11 @@ def test_standing_minor_alarm_blocks_writes_unless_the_policy_opts_in():
     assert review(standing_alarm_days=7)[0] == "approve"
     env.sim.raise_alarm(other, "RF_UNIT_FAILURE", "critical", when=env.now - pd.Timedelta(days=30))
     assert review(standing_alarm_days=7)[0] == "reject"                                  # 级别高的，挂得再久也阻止
+    # 第 5 步的缺省安全门：这个动作是把日志里的变更原样回退，别的小区上的告警不再阻止；
+    # 本小区上那条旧告警照旧阻止，除非打开 standing_alarm_days
+    assert review(SafetyPolicy)[0] == "reject"
+    decision, chk = review(SafetyPolicy, standing_alarm_days=7)
+    assert decision == "approve" and "原样回退" in chk["detail"]
 
 
 class RevertingDiagnoser:

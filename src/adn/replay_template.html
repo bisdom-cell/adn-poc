@@ -317,6 +317,7 @@ tr.pick:hover td { background: var(--inset); }
     escalated: '转人工', verify_resolved: '验证通过', verify_improved: '验证：有改善', verify_inconclusive: '验证：数据不足',
     verify_no_effect: '验证：无效', verify_regressed: '验证：变差', rolled_back: '回滚', rollback_failed: '回滚失败',
     merged: '并案', skipped: '跳过', closed: '关闭', still_degraded: '仍未恢复',
+    rerouted: '程序改派', rechecked: '复查新告警', rediagnosed: '重新诊断',
   };
   const RESOLVED = { auto: 'Agent 自动修复', field: '派单，现场修复', human: '转人工后修复', redispatch: '转人工后改派，现场修复' };
   const RES_CH = { auto: 'auto', field: 'field', human: 'human', redispatch: 'human' };
@@ -683,7 +684,9 @@ tr.pick:hover td { background: var(--inset); }
       h('p', { class: 'kv' }, '根因小区 ', h('b', { class: 'mono', text: d.cell || '-' }), '　置信度 ', h('b', { text: num(d.confidence, 2) }),
         '　来源 ', h('b', { text: d.source === 'rules' ? '规则' : '模型' })),
       h('p', { text: d.summary }),
-      d.evidence.length ? h('ul', null, d.evidence.map(e => h('li', { text: e }))) : null));
+      d.evidence.length ? h('ul', null, d.evidence.map(e => h('li', { text: e }))) : null,
+      (c.previous || []).map(p => h('p', { class: 'kv', text: `${fmt(T(p.time_utc))} 出现新告警后重新诊断。原结论：${p.name || p.type}，根因小区 ${p.cell || '-'}，置信度 ${num(p.confidence, 2)}` })),
+      c.siblings && c.siblings.length ? h('p', { class: 'kv', text: `同一个事件里还有别的独立根因，各自立案、各自过安全门：${c.siblings.join('、')}` }) : null));
 
     if (S.truth) {
       left.push(h('div', { class: 'blk' }, h('h3', { text: '对照真值（系统运行时看不到）' }),

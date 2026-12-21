@@ -60,6 +60,21 @@ class SafetyPolicy:
     # 实验性开关，缺省关闭（任何活动的硬件告警都阻止本站的参数调整）。设置为天数 N 之后：
     # 级别是 minor / warning、并且已经持续超过 N 天的硬件告警不再阻止。major / critical 或者近期才出现的告警照旧阻止
     standing_alarm_days: float | None = None
+    # 第 5 步新增，缺省打开；SafetyPolicy.step4() 把它们关掉，行为回到第 4 步
+    # 把日志里的近期变更原样回退时，同站其他小区的硬件告警不再阻止（本小区自己有告警、全站传输闪断照旧阻止）。
+    # 那条检查要防的是“用调参数去补偿物理故障”，原样回退不是补偿
+    revert_past_other_cell_alarm: bool = True
+    # 诊断指出了是哪一次变更造成的，就允许把那一次变更原样回退，不受“这类根因只能动哪几个参数”的限制
+    # （参数白名单照旧生效，所以管理状态这类参数仍然不能自动改）
+    revert_cited_change: bool = True
+    # “原样回退”不认这些账号做的变更：闭环自己的下发（由验证和回滚环节负责），以及值班工程师处理工单时做的修复。
+    # 放宽了回退的条件，就要防止一次误诊把刚修好的故障又改回去。现网里填实际的账号
+    protected_operators: tuple[str, ...] = ("adn-agent", "noc_engineer")
+
+    @classmethod
+    def step4(cls, **kw) -> "SafetyPolicy":
+        """第 4 步的安全门：第 5 步新增的两条放行规则和账号保护都关掉。"""
+        return cls(**{**dict(revert_past_other_cell_alarm=False, revert_cited_change=False, protected_operators=()), **kw})
 
 
 @dataclass
@@ -153,21 +168,36 @@ class SafetyGate:
         # 动作与诊断是否匹配
         key = (a.kind, a.param if a.kind == "set_param" else None)
         is_revert = a.kind == "set_param" and self._logged_old_value(env, a.cell_id, a.param, a.value)
+        restores_nb = a.kind == "add_neighbor" and self._logged_removed(env, a.cell_id, a.target)
         what = f"{a.kind}{' ' + a.param if a.param else ''}"
+        # 日志里确实有这样一条变更，但它是闭环自己或值班工程师做的：不算可以原样回退的变更，把原因说清楚
+        guarded = ("。日志里对应的那次变更是闭环自己下发的或值班工程师处理工单时做的，不自动回退，请转人工确认"
+                   if a.kind == "set_param" and not is_revert and pol.protected_operators
+                   and self._logged_old_value(env, a.cell_id, a.param, a.value, any_operator=True) else "")
         if t == "other_config":
             ok = a.kind == "set_param" and is_revert
             check("动作与诊断匹配", ok, f"{what} 是把近期变更回退到日志里的旧值" if ok
-                  else "这类诊断只允许把近期变更原样回退到日志里的旧值")
+                  else "这类诊断只允许把近期变更原样回退到日志里的旧值" + guarded)
         else:
             ok = key in ALLOWED.get(t, set())
-            check("动作与诊断匹配", ok, f"{t} {'允许' if ok else '不允许'} {what}")
+            cited = None if ok or not pol.revert_cited_change or cat != "config" else self._cited_revert(env, diag, a)
+            if cited:
+                check("动作与诊断匹配", True, f"{what} 是把诊断指出的那次变更（{cited['time_utc']}）原样回退到日志里的旧值")
+            else:
+                check("动作与诊断匹配", ok, f"{t} {'允许' if ok else '不允许'} {what}" + ("" if ok else guarded))
 
         # 硬件、传输告警
         site_cells = set(env.site_cells(site, rat))
         hard = [x for x in env.alarms() if x["cell_id"] in site_cells
                 and not x.get("cleared_utc") and x["alarm_type"] in HARD_ALARMS]
         standing = [x for x in hard if self._is_standing(env, x)]
-        active = sorted({x["alarm_type"] for x in hard if not self._is_standing(env, x)})
+        blocking = [x for x in hard if not self._is_standing(env, x)]
+        elsewhere: list[dict] = []
+        if pol.revert_past_other_cell_alarm and (is_revert or restores_nb):
+            # 原样回退不是“用参数补偿硬件故障”：只有本小区自己的硬件告警才阻止
+            elsewhere = [x for x in blocking if x["cell_id"] != a.cell_id]
+            blocking = [x for x in blocking if x["cell_id"] == a.cell_id]
+        active = sorted({x["alarm_type"] for x in blocking})
         since = (env.now - pd.Timedelta(hours=24)).isoformat()
         flaps = sum(1 for x in env.alarms() if x["cell_id"] in site_cells and x["alarm_type"] == FLAP_ALARM
                     and x["raised_utc"] >= since)
@@ -175,6 +205,9 @@ class SafetyGate:
         if standing:
             detail += (f"；另有 {len(standing)} 条低级别告警已持续超过 {pol.standing_alarm_days:g} 天，按策略不计入"
                        f"（{', '.join(sorted({x['alarm_type'] for x in standing}))}）")
+        if elsewhere:
+            where = "、".join(sorted({f"{x['cell_id']} {x['alarm_type']}" for x in elsewhere}))
+            detail += f"；同站其他小区有硬件告警（{where}），本动作是把日志里的近期变更原样回退，不是用参数补偿硬件故障，按策略不阻止"
         check("本站没有硬件或传输告警", not active and flaps < 5, detail)
 
         # 频率与影响范围
@@ -216,13 +249,14 @@ class SafetyGate:
             return False
         return pd.Timestamp(alarm["raised_utc"]) <= env.now - pd.Timedelta(days=days)
 
-    def _logged_old_value(self, env: NetworkEnv, cell: str, param: str | None, value: Any) -> bool:
-        """新值是否等于变更日志里记录的旧值（即原样回退）。"""
+    def _logged_old_value(self, env: NetworkEnv, cell: str, param: str | None, value: Any, any_operator: bool = False) -> bool:
+        """新值是否等于变更日志里记录的旧值（即原样回退）。any_operator=True 时不看是谁做的变更，只用来给出拒绝原因。"""
         if param is None or value is None:
             return False
         since = (env.now - pd.Timedelta(hours=self.policy.restore_lookback_hours)).isoformat()
         for c in env.changes():
-            if c["cell_id"] == cell and c["param"] == param and c["time_utc"] >= since and c.get("old") is not None:
+            if (c["cell_id"] == cell and c["param"] == param and c["time_utc"] >= since and c.get("old") is not None
+                    and (any_operator or self._revertible(c))):
                 try:
                     if abs(float(c["old"]) - float(value)) < 0.05:
                         return True
@@ -230,6 +264,39 @@ class SafetyGate:
                     if c["old"] == value:
                         return True
         return False
+
+    def _revertible(self, change: dict) -> bool:
+        """这条变更能不能被“原样回退”：闭环自己和值班工程师做的变更不能（见 SafetyPolicy.protected_operators）。"""
+        return change.get("operator") not in self.policy.protected_operators
+
+    def _logged_removed(self, env: NetworkEnv, cell: str, target: str | None) -> bool:
+        """target 是不是变更日志里近期从 cell 的邻区表里删掉的（把它加回来属于原样回退）。"""
+        if not target:
+            return False
+        since = (env.now - pd.Timedelta(hours=self.policy.restore_lookback_hours)).isoformat()
+        return any(c["cell_id"] == cell and c["param"] == "neighbor_remove" and c.get("old") == target
+                   and c["time_utc"] >= since and self._revertible(c) for c in env.changes())
+
+    def _cited_revert(self, env: NetworkEnv, diag: Diagnosis, a: Action) -> dict | None:
+        """动作是不是“把诊断指出的那一次变更原样回退”。不相信诊断里带的数值，回到变更日志里核对。"""
+        cited = getattr(diag, "cited_change", None)
+        if a.kind != "set_param" or not cited or cited.get("cell_id") != a.cell_id or cited.get("param") != a.param:
+            return None
+        since = (env.now - pd.Timedelta(hours=self.policy.restore_lookback_hours)).isoformat()
+        for c in env.changes():
+            if c["cell_id"] != a.cell_id or c["param"] != a.param or c["time_utc"] < since or c.get("old") is None:
+                continue
+            if not self._revertible(c):
+                continue
+            if cited.get("time_utc") and c["time_utc"] != cited["time_utc"]:
+                continue
+            try:
+                same = abs(float(c["old"]) - float(a.value)) < 0.05
+            except (TypeError, ValueError):
+                same = c["old"] == a.value
+            if same:
+                return c
+        return None
 
     def _check_param(self, env, diag, a: Action, rat: str, params: dict, is_revert: bool, check):
         pol = self.policy
@@ -276,9 +343,7 @@ class SafetyGate:
         check("确有变化", a.target not in configured, "已经是邻区" if a.target in configured else "尚未配置")
         near = [r["cell_id"] for r in env.nearby_cells(a.cell_id, self.policy.neighbor_rank_limit)]
         cosite = env.cosite_cells(a.cell_id)
-        since = (env.now - pd.Timedelta(hours=self.policy.restore_lookback_hours)).isoformat()
-        removed = any(c["cell_id"] == a.cell_id and c["param"] == "neighbor_remove" and c.get("old") == a.target
-                      and c["time_utc"] >= since for c in env.changes())
+        removed = self._logged_removed(env, a.cell_id, a.target)
         check("邻区合理", a.target in near or a.target in cosite or removed,
               "近期被删除的邻区" if removed else ("规划上的近邻" if a.target in near or a.target in cosite else
                                          f"不在规划上最近的 {self.policy.neighbor_rank_limit} 个邻区内，也不是近期被删除的"))

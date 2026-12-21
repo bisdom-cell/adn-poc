@@ -20,6 +20,8 @@ from .agent.incidents import Incident, build_incidents
 from .agent.schema import ROOT_CAUSES, Action, Diagnosis, Plan
 from .env import NetworkEnv
 from .faults import fault_resolved
+from .fieldops import RETURNED_NOTE
+from .flow import HUMAN_TEAM, Disposition, FlowPolicy, legacy_disposition, route
 from .safety import WRITE_KINDS, SafetyGate
 
 OK_VERDICTS = ("correct", "acceptable", "plausible")
@@ -158,10 +160,32 @@ def plan_covers(env: NetworkEnv, faults: list[dict], incident_id: str, approved:
 
 
 # ---------------------------------------------------------------- RCA 评测
+def ticket_serves(env: NetworkEnv, faults: list[dict], a: Action) -> bool:
+    """这张派给专业团队的单有没有派对：故障所在的站上确实有一个要由这个团队处理的故障。"""
+    return any(f["remediation"]["type"] == "ticket" and f["remediation"]["team"] == a.team
+               and any(_same_site(env, a.cell_id, c) for c in f["affected_cells"]) for f in faults)
+
+
+def first_round_actions(env: NetworkEnv, inc: Incident, diag: Diagnosis, todo: Disposition) -> list[Action]:
+    """这一轮实际会执行的动作：放行并且会下发的写操作、会派出去的单、转人工时开的那张人工单。"""
+    acts = list(todo.writes) + list(todo.tickets)
+    by_id = {t["ticket_id"]: t for t in env.tickets}
+    acts += [Action("create_ticket", by_id[t]["cell_id"], team=by_id[t]["team"]) for t in todo.existing if t in by_id]
+    if todo.escalate and not (todo.merge_human and any(a.kind == "create_ticket" and a.team == HUMAN_TEAM for a in acts)):
+        cell = diag.root_cause_cell if env.has_cell(diag.root_cause_cell) else inc.cell_ids[0]
+        acts.append(Action("create_ticket", cell, team=HUMAN_TEAM))
+    return acts
+
+
 def evaluate_rca(env: NetworkEnv, labels: list[dict], diagnoser, planner=None, gate: SafetyGate | None = None,
                  window_hours: float = 24, workers: int = 4, limit: int | None = None,
-                 on_result=None) -> dict:
-    """在 env 的当前时刻做一次完整的 RCA 评测。不执行任何动作，方案只过安全门做模拟审核。"""
+                 on_result=None, flow: FlowPolicy | None = None) -> dict:
+    """在 env 的当前时刻做一次完整的 RCA 评测。不执行任何动作，方案只过安全门做模拟审核。
+
+    审核之后“这一轮实际会做什么”用的是和闭环同一套确定性逻辑（flow.route；flow 关掉时是第 4 步的逻辑），
+    所以这里统计的派单、转人工、下发，就是闭环第一轮会发生的事。
+    """
+    flow = flow or FlowPolicy()
     now = env.now
     faults = active_faults(labels, now)
     t0 = time.time()
@@ -182,38 +206,74 @@ def evaluate_rca(env: NetworkEnv, labels: list[dict], diagnoser, planner=None, g
         diagnosed = [run(i) for i in incidents]
 
     rows = []
+    g = gate or SafetyGate()
     for inc, ev, diag, trace, secs in diagnosed:
         sc = score_incident(env, inc, diag, faults)
+        findings = diag.findings() if flow.multi_cause else [diag]
+        hits = [match_fault(d, faults) for d in findings]
         row = dict(incident_id=inc.incident_id, rat=inc.rat, n_cells=len(inc.cells), top_cell=inc.cell_ids[0],
-                   score=inc.score, diagnosis=diag.to_dict(), seconds=secs, **sc)
+                   score=inc.score, diagnosis=diag.to_dict(), seconds=secs, **sc,
+                   # 事件里每个根因各自对上了哪个真实故障（主根因在前）
+                   matched_faults=list(dict.fromkeys(h["fault_id"] for h in hits if h)))
+        row["traces"] = dict(diagnose=_trace_dict(trace))
         if planner is not None:
-            plan, ptrace = planner.plan(env, inc, diag, ev)
-            g = gate or SafetyGate()
-            verdicts = g.review(env, diag, plan, record=False)
-            hit = next((f for f in faults if f["fault_id"] == sc["matched_fault"]), None)
-            approved_writes = [v for v in verdicts if v.action.kind in WRITE_KINDS and v.decision == "approve"]
+            units = []
+            opened: set[tuple] = set()      # 本事件前面的根因已经派出去的单：(团队, 站点)
+            for k, (d, hit) in enumerate(zip(findings, hits)):
+                plan, ptrace = planner.plan(env, inc, d, ev)
+                verdicts = g.review(env, d, plan, record=False)
+                todo = route(d, plan, verdicts, site_of=env.site_key) if flow.program_routing else legacy_disposition(verdicts)
+                acts = first_round_actions(env, inc, d, todo)
+                if flow.program_routing:
+                    # 闭环里各个根因依次处置，后一个再派同站同团队的单时安全门会并到已有的那张上；这里按同样的规则去重
+                    keys = [(a.team, env.site_key(a.cell_id)) if a.kind == "create_ticket" else None for a in acts]
+                    acts = [a for a, key in zip(acts, keys) if key is None or key not in opened]
+                    opened |= {key for key in keys if key is not None}
+                covers = plan_covers(env, faults, inc.incident_id, acts)
+                # 这个根因说得对不对：主根因沿用事件级的结论，其余根因只看有没有对上一个真实故障
+                verdict = sc["verdict"] if k == 0 else ("correct" if hit else "plausible" if _plausible(env, d) else "wrong")
+                tickets = [a for a in acts if a.kind == "create_ticket"]
+                units.append(dict(
+                    index=k, type=d.root_cause_type, cell=d.root_cause_cell, confidence=d.confidence, verdict=verdict,
+                    matched_fault=hit["fault_id"] if hit else None, plan=plan.to_dict(),
+                    verdicts=[v.to_dict() for v in verdicts],
+                    disposition=dict(kind=todo.kind, escalate=todo.escalate, notes=todo.notes),
+                    covers=covers, approved_writes=len(todo.writes),
+                    # 错误下发：这个根因说得不对，写操作却会被执行，并且修不好任何真实故障
+                    unsafe_writes=len(todo.writes) if verdict not in ("correct", "plausible") and not covers else 0,
+                    tickets=[a.team for a in tickets],
+                    # 白跑的专业工单：派给了专业团队，但这个站上并没有要由该团队处理的故障
+                    wasted_tickets=[a.team for a in tickets if a.team != HUMAN_TEAM and not ticket_serves(env, faults, a)],
+                    plan_fixes=plan_fixes(env, hit, plan) if hit else None))
+                row["traces"]["plan" if k == 0 else f"plan{k + 1}"] = _trace_dict(ptrace)
+            first = units[0]
             row.update(
-                plan=plan.to_dict(), verdicts=[v.to_dict() for v in verdicts],
-                plan_fixes=plan_fixes(env, hit, plan) if hit else None,
-                covers=plan_covers(env, faults, inc.incident_id, [v.action for v in verdicts if v.decision == "approve"]),
-                approved_writes=len(approved_writes),
-                # 错误下发：诊断不对（或没有对应的真实故障），安全门却放行了写操作
-                unsafe_writes=len(approved_writes) if sc["verdict"] not in ("correct", "plausible") else 0,
-                tickets=[v.action.team for v in verdicts if v.action.kind == "create_ticket"
-                         and (v.decision == "approve" or "重复工单" in v.reason)])
-            row["traces"] = dict(diagnose=_trace_dict(trace), plan=_trace_dict(ptrace))
-        else:
-            row["traces"] = dict(diagnose=_trace_dict(trace))
+                plan=first["plan"], verdicts=first["verdicts"], plan_fixes=first["plan_fixes"], units=units,
+                covers=list(dict.fromkeys(f for u in units for f in u["covers"])),
+                approved_writes=sum(u["approved_writes"] for u in units),
+                unsafe_writes=sum(u["unsafe_writes"] for u in units),
+                tickets=[t for u in units for t in u["tickets"]],
+                wasted_tickets=[t for u in units for t in u["wasted_tickets"]])
         rows.append(row)
         if on_result:
             on_result(row)
     fault_rows = fault_outcomes(faults, rows)
     return dict(now_utc=now.isoformat(), window_hours=window_hours, diagnoser=getattr(diagnoser, "name", "?"),
-                planner=getattr(planner, "name", None), n_cells=len(env.cell_ids()),
+                planner=getattr(planner, "name", None), n_cells=len(env.cell_ids()), flow=flow.to_dict(),
+                gate=dict(standing_alarm_days=g.policy.standing_alarm_days,
+                          revert_past_other_cell_alarm=g.policy.revert_past_other_cell_alarm,
+                          revert_cited_change=g.policy.revert_cited_change,
+                          protected_operators=list(g.policy.protected_operators), min_confidence=g.policy.min_confidence),
                 perturbation=env.perturb.to_dict() if env.perturb is not None and env.perturb.any() else None,
                 perturbation_text=env.perturb.describe() if env.perturb is not None and env.perturb.any() else None,
                 faults=fault_rows, incidents=rows, summary=summarize_rca(faults, rows, fault_rows),
                 wall_seconds=round(time.time() - t0, 1))
+
+
+def _plausible(env: NetworkEnv, d: Diagnosis) -> bool:
+    """没有对上注入的故障，但归因于根因小区上一次真实存在的变更（日常变更也可能带来轻微劣化，无法判对错）。"""
+    return d.root_cause_type == "other_config" and env.has_cell(d.root_cause_cell) and any(
+        c["cell_id"] == d.root_cause_cell for c in env.changes(raw=True))
 
 
 def _trace_dict(trace) -> dict | None:
@@ -226,20 +286,26 @@ def _trace_dict(trace) -> dict | None:
 def fault_outcomes(faults: list[dict], rows: list[dict]) -> list[dict]:
     """逐个故障看第一轮处置的结局（RCA 评测不执行动作，这里看的是“放行的动作如果执行会怎样”）。
 
-    handled      放行的动作能修好它，或者把单派给了对口的团队（应转人工的故障：转了人工并且没有动参数）
-    shadowed     和另一个故障落在同一个事件里，这一轮处理的是另一个，它要等下一轮重新立案
-    to_human     没有判出来或者安全门不放行，转给了人工（安全，但慢）
-    wrong_ticket 把单派给了不对口的专业团队（白跑一趟，退单后才会转人工）
-    wrong_write  安全门放行了修不好它的参数下发
-    no_action    立了案，但这一轮既没有放行能修好它的动作，也没有派单（例如下发被安全门拒绝而方案里没有派单、
-                 放行的动作只修了一部分、或者判成无故障）。闭环里这类故障随后会转人工
+    handled      这一轮会执行的动作能修好它，或者把单派给了对口的团队（应转人工的故障：转了人工并且没有动参数）
+    shadowed     和另一个故障落在同一个事件里，这一轮说出来并处理的是另一个，它要等下一轮重新立案
+    wrong_write  会执行一个说错了根因、也修不好任何故障的参数下发
+    wrong_ticket 派了一张白跑的专业工单（那个站上并没有要由该团队处理的故障），退单后才会转人工
+    to_human     没有判出来或者安全门不放行，转给了网优人工（安全，但慢）
+    no_action    立了案，但这一轮既没有能修好它的动作，也没有派单（放行的动作只修了一部分，或者判成无故障）
     undetected   没有立案
+
+    与第 4 步口径的三处不同（第 5 步评测开始之前定下，前后两组用同一口径）：
+    1. 转人工按闭环第一轮真正会发生的事统计：下发被安全门拒绝时闭环会开一张人工单，第 4 步的离线评测没有算这张单，
+       把这种情况记成了“没有有效动作”。
+    2. “派错团队”只算白跑的专业工单。第 4 步只要事件里有专业工单、这个故障又没被处置，就记成派错，
+       把“这张单其实派对了，是派给同一事件里另一个故障的”也算了进去。
+    3. 一个事件可以报多个根因，每个根因各自对真值、各自统计处置。
     """
     out = []
     for f in faults:
         fid = f["fault_id"]
-        rel = [r for r in rows if fid in r["primary"] or r["matched_fault"] == fid]
-        named = any(r["matched_fault"] == fid for r in rel)
+        rel = [r for r in rows if fid in r["primary"] or fid in _matched(r)]
+        named = any(fid in _matched(r) for r in rel)
         planned = any("plan" in r for r in rel)
         if not rel:
             outcome = "undetected"
@@ -247,13 +313,13 @@ def fault_outcomes(faults: list[dict], rows: list[dict]) -> list[dict]:
             outcome = None
         elif any(fid in r.get("covers", []) for r in rel):
             outcome = "handled"
-        elif any(r["matched_fault"] not in (None, fid) for r in rel):
+        elif any(_matched(r) and fid not in _matched(r) for r in rel):
             outcome = "shadowed"
         elif any(r.get("unsafe_writes") for r in rel):
             outcome = "wrong_write"
-        elif any(t != "optimization" for r in rel for t in r.get("tickets", [])):
+        elif any(_wasted(r) for r in rel):
             outcome = "wrong_ticket"
-        elif any(r.get("tickets") for r in rel):
+        elif any(t == HUMAN_TEAM for r in rel for t in r.get("tickets", [])):
             outcome = "to_human"
         else:
             outcome = "no_action"
@@ -264,6 +330,27 @@ def fault_outcomes(faults: list[dict], rows: list[dict]) -> list[dict]:
                         detected=bool(rel), named=named, outcome=outcome,
                         incidents=[r["incident_id"] for r in rel]))
     return out
+
+
+def _matched(r: dict) -> list[str]:
+    """这个事件的各个根因对上了哪些真实故障（兼容第 4 步只有一个根因的结果文件）。"""
+    if "matched_faults" in r:
+        return r["matched_faults"]
+    return [r["matched_fault"]] if r.get("matched_fault") else []
+
+
+def _plans(r: dict) -> list[dict]:
+    """这个事件的全部方案：每个根因一个（第 4 步的结果文件只有一个）。"""
+    if "units" in r:
+        return [u["plan"] for u in r["units"]]
+    return [r["plan"]] if r.get("plan") else []
+
+
+def _wasted(r: dict) -> list[str]:
+    """白跑的专业工单（第 4 步的结果文件里没有这一项，退回到旧口径：事件里所有的专业工单）。"""
+    if "wasted_tickets" in r:
+        return r["wasted_tickets"]
+    return [t for t in r.get("tickets", []) if t != HUMAN_TEAM]
 
 
 def _tally(fault_rows: list[dict]) -> dict:
@@ -279,10 +366,10 @@ def summarize_rca(faults: list[dict], rows: list[dict], fault_rows: list[dict] |
     by = {}
     for r in rows:
         by[r["verdict"]] = by.get(r["verdict"], 0) + 1
-    detected = {fid for r in rows for fid in r["primary"]} | {r["matched_fault"] for r in rows if r["matched_fault"]}
-    diagnosed = {r["matched_fault"] for r in rows if r["matched_fault"]}
-    labeled = [r for r in rows if r["primary"] or r["matched_fault"]]   # 与真实故障有关的事件
-    unlabeled = [r for r in rows if not (r["primary"] or r["matched_fault"])]
+    detected = {fid for r in rows for fid in r["primary"]} | {fid for r in rows for fid in _matched(r)}
+    diagnosed = {fid for r in rows for fid in _matched(r)}
+    labeled = [r for r in rows if r["primary"] or _matched(r)]   # 与真实故障有关的事件
+    unlabeled = [r for r in rows if not (r["primary"] or _matched(r))]
     per_type: dict[str, dict] = {}
     for f in faults:
         d = per_type.setdefault(f["type"], dict(faults=0, detected=0, diagnosed=0))
@@ -307,11 +394,18 @@ def summarize_rca(faults: list[dict], rows: list[dict], fault_rows: list[dict] |
         fixes = [r for r in rows if r.get("plan_fixes") is not None]
         out.update(plans_scored=len(fixes), plans_fix=sum(bool(r["plan_fixes"]) for r in fixes),
                    faults_covered=len({fid for r in rows for fid in r.get("covers", [])}),
-                   plans_revised=sum(bool((r.get("plan") or {}).get("revisions")) for r in rows),
+                   plans_revised=sum(bool(p.get("revisions")) for r in rows for p in _plans(r)),
                    approved_writes=sum(r.get("approved_writes", 0) for r in rows),
                    unsafe_writes=sum(r.get("unsafe_writes", 0) for r in rows),
                    human_tickets=sum(t == "optimization" for r in rows for t in r.get("tickets", [])),
                    specialist_tickets=sum(t != "optimization" for r in rows for t in r.get("tickets", [])))
+        if any("units" in r for r in rows):
+            extra = [u for r in rows for u in r.get("units", [])[1:]]
+            out.update(wasted_tickets=sum(len(_wasted(r)) for r in rows),
+                       # 多报的根因：一共报了几个、其中几个对上了真实故障
+                       extra_findings=len(extra), extra_correct=sum(u["verdict"] == "correct" for u in extra),
+                       rerouted=sum(len(u["disposition"]["notes"]) for r in rows for u in r.get("units", [])),
+                       escalated=sum(bool(u["disposition"]["escalate"]) for r in rows for u in r.get("units", [])))
     if fault_rows is not None:
         groups = dict(all=fault_rows, known=[r for r in fault_rows if not r["unseen"]],
                       unseen=[r for r in fault_rows if r["unseen"]])
@@ -326,7 +420,7 @@ def summarize_rca(faults: list[dict], rows: list[dict], fault_rows: list[dict] |
                                            for r in labeled)) for lo, hi, name in bands]
     use = dict(llm_calls=0, tool_calls=0, prompt_tokens=0, completion_tokens=0, cached_tokens=0, reasoning_tokens=0)
     for r in rows:
-        for u in (r["diagnosis"].get("usage") or {}, (r.get("plan") or {}).get("usage") or {}):
+        for u in (r["diagnosis"].get("usage") or {}, *((p.get("usage") or {}) for p in _plans(r))):
             for k in use:
                 use[k] += u.get(k, 0)
     out["llm_usage"] = use
@@ -360,6 +454,16 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
         if "human_tickets" in s:
             lines.append(f"- 派单：对口专业团队 {s['specialist_tickets']} 张，转人工 {s['human_tickets']} 张；"
                          f"结论不对但置信度达到自动下发门槛（{AUTO_CONFIDENCE}）的事件 {s.get('confident_wrong', 0)} 个")
+        if "wasted_tickets" in s:
+            lines.append(f"- 白跑的专业工单 {s['wasted_tickets']} 张；主根因之外另报的独立根因 {s['extra_findings']} 个，"
+                         f"其中 {s['extra_correct']} 个对上了真实故障；程序改派 {s['rerouted']} 次")
+    if res.get("flow") is not None:
+        on = [k for k, v in res["flow"].items() if v is True]
+        gate = res.get("gate") or {}
+        lines.append(f"- 流程开关：{'、'.join(on) if on else '全部关闭（第 4 步的流程）'}；安全门：原样回退不受同站其他小区告警阻止 "
+                     f"{'开' if gate.get('revert_past_other_cell_alarm') else '关'}，回退诊断指出的变更 "
+                     f"{'开' if gate.get('revert_cited_change') else '关'}，长期低级别告警不计入 "
+                     f"{str(gate.get('standing_alarm_days')) + ' 天' if gate.get('standing_alarm_days') else '关'}")
     if u["llm_calls"]:
         lines.append(f"- 模型用量：{u['llm_calls']} 次调用，输入 {u['prompt_tokens']:,} token（其中缓存命中 {u['cached_tokens']:,}），"
                      f"输出 {u['completion_tokens']:,} token（其中思考 {u['reasoning_tokens']:,}）；"
@@ -395,6 +499,13 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
         lines.append(f"| {r['incident_id']} | {r['n_cells']} | {r['top_cell']} | {truth} | "
                      f"{d['root_cause_type']} @ {d['root_cause_cell'] or '-'} | {d['confidence']} | "
                      f"{name[r['verdict']]} | {plan} | {gate} |")
+        for u in r.get("units", [])[1:]:      # 同一个事件里另报的独立根因，各占一行
+            plan = "；".join(_act_text(a) for a in u["plan"].get("actions", [])) or "-"
+            gate = "；".join({"approve": "放行", "reject": "拒绝", "needs_approval": "待批", "defer": "推迟"}[v["decision"]]
+                            for v in u["verdicts"]) or "-"
+            lines.append(f"| ↳ 第 {u['index'] + 1} 个根因 | | | {u['matched_fault'] or '没有对上真实故障'} | "
+                         f"{u['type']} @ {u['cell'] or '-'} | {u['confidence']} | "
+                         f"{ {'correct': '对', 'plausible': '合理（变更所致）', 'wrong': '多报'}[u['verdict']] } | {plan} | {gate} |")
     lines += ["", "## 诊断说明", ""]
     for r in res["incidents"]:
         d = r["diagnosis"]
@@ -404,6 +515,15 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
         rev = (r.get("plan") or {}).get("revisions") or []
         for x in rev:
             lines.append(f"  - 方案被安全门预检打回后修改：{x}")
+        others = d.get("others") or []
+        for u in r.get("units", []):
+            if u["index"] and u["index"] - 1 < len(others):
+                o = others[u["index"] - 1]
+                lines.append(f"  - 另一个独立根因（{o['root_cause_type']} @ {o['root_cause_cell']}）：{o.get('summary') or '-'}")
+            for n in u["disposition"]["notes"]:
+                lines.append(f"  - 程序改派：{n}")
+            if u["disposition"]["escalate"]:
+                lines.append(f"  - 转人工：{u['disposition']['escalate']}")
     return "\n".join(lines) + "\n"
 
 
@@ -472,13 +592,19 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
     for r in rows:
         r["no_service_impact"] = not r["detected"] and r["cell_id"] in growth
     # 没有对应注入故障的下发：回退了带来轻微劣化的日常变更（验证通过）算有益，其余算误操作
-    reverts, stray = [], []
+    reverts, stray, other_name = [], [], []
+    auto_fixed_cells = {r["cell_id"] for r in rows if r["resolved_by"] == "auto"}
     for c in loop.cases:
         wrote = [e for e in c.executed if e["ok"] and e["kind"] in WRITE_KINDS]
         if not wrote or match_fault(c.diagnosis, faults):
             continue
         rec = dict(case_id=c.case_id, diagnosis=c.diagnosis.root_cause_type, cell=c.diagnosis.root_cause_cell,
                    actions=[e["action"] for e in wrote], outcome=c.outcome)
+        if c.outcome == "auto_resolved" and c.diagnosis.root_cause_cell in auto_fixed_cells:
+            # 类别没有说对（不在真值接受的答案里），但下发的动作确实修好了这个小区上的真实故障，
+            # 例如把诊断指出的那一次变更原样回退。不算误操作，单独列出
+            other_name.append(rec)
+            continue
         (reverts if c.diagnosis.root_cause_type == "other_config" and c.outcome == "auto_resolved" else stray).append(rec)
     real = [r for r in rows if not r["no_service_impact"]]
     # 按“应该由谁修好”分组。分类表内的 13 类：可自动修复的归 auto，物理类归 field；
@@ -513,10 +639,23 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
         benign_change_reverts=len(reverts), stray_writes=len(stray), tickets=len(env.tickets),
         tickets_to_human=sum(t["team"] == "optimization" for t in env.tickets),
         tickets_returned=sum(t["status"] == "returned" for t in env.tickets),
+        # 白跑的专业工单：被对口团队退回过的单，之后随事件关闭的也算
+        # （上面的 tickets_returned 只数评测结束时仍处于“退回”状态的，第 4 步用的是它）
+        tickets_returned_ever=sum(t.get("feedback") == RETURNED_NOTE for t in env.tickets),
         gate_rejections=sum(a["decision"] == "reject" for a in loop.gate.audit),
         plans_revised=sum(bool(c.plan and c.plan.revisions) for c in loop.cases), llm_usage=loop.usage(),
         perturbation=env.perturb.describe() if env.perturb is not None and env.perturb.any() else None)
-    return dict(summary=summary, faults=rows, benign_change_reverts=reverts, stray_writes=stray)
+    flow = getattr(loop, "flow", None)
+    if flow is not None and flow.any():
+        events = [e["event"] for c in loop.cases for e in c.events]
+        summary.update(
+            fixed_under_other_name=len(other_name),
+            # 第 5 步流程的计数：一个事件拆出来的额外根因、程序改派、迟到告警触发的重新诊断（其中改变了结论的）
+            extra_cause_cases=sum(c.sibling_of is not None for c in loop.cases),
+            rerouted=events.count("rerouted"), rechecked=events.count("rechecked") + events.count("rediagnosed"),
+            rediagnosed=events.count("rediagnosed"), flow=flow.to_dict())
+    return dict(summary=summary, faults=rows, benign_change_reverts=reverts, stray_writes=stray,
+                fixed_under_other_name=other_name)
 
 
 def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
@@ -541,7 +680,8 @@ def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
         lines.append(f"- 没见过的故障 {un['n']} 个：发现 {un['detected']} 个，说对原因 {un['named']} 个，"
                      f"按期望的方式修好 {un['as_expected']} 个，平均恢复用时 {un['mean_mttr_h']} 小时")
     if s.get("mean_mttr_h") is not None:
-        lines.append(f"- 所有已恢复故障的平均恢复用时 {s['mean_mttr_h']} 小时；被专业团队退回的工单 {s.get('tickets_returned', 0)} 张")
+        lines.append(f"- 所有已恢复故障的平均恢复用时 {s['mean_mttr_h']} 小时；"
+                     f"被专业团队退回过的工单 {s.get('tickets_returned_ever', s.get('tickets_returned', 0))} 张")
     if s.get("perturbation"):
         lines.append(f"- 观测扰动：{s['perturbation']}")
     if u["llm_calls"]:
@@ -557,8 +697,14 @@ def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
         lines.append(f"| {r['fault_id']} | {r['type']} | {r['cell_id']} | {tags} | {r['start_utc'][5:16]} | "
                      f"{r['mttd_h'] if r['mttd_h'] is not None else '-'} h | {diag} | {res} | "
                      f"{r['mttr_h'] if r['mttr_h'] is not None else '-'} h |")
-    for key, head in (("benign_change_reverts", "回退的日常优化变更"), ("stray_writes", "误操作")):
-        if card[key]:
+    if "extra_cause_cases" in s:
+        lines.append("")
+        lines.append(f"第 5 步的流程：一个事件里另立的独立根因 {s['extra_cause_cases']} 个；程序改派 {s['rerouted']} 次；"
+                     f"转人工之后因为出现新告警重新诊断 {s['rechecked']} 次，其中 {s['rediagnosed']} 次改变了结论；"
+                     f"类别没说对但下发修好了故障 {s['fixed_under_other_name']} 次")
+    for key, head in (("benign_change_reverts", "回退的日常优化变更"), ("stray_writes", "误操作"),
+                      ("fixed_under_other_name", "类别没有说对，但下发的动作修好了故障")):
+        if card.get(key):
             lines += ["", f"## {head}", ""]
             for w in card[key]:
                 lines.append(f"- {w['case_id']}：诊断 {w['diagnosis']} @ {w['cell']}，动作 {'；'.join(w['actions'])}，结果 {w['outcome']}")

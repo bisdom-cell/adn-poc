@@ -174,6 +174,13 @@ class NetworkEnv:
             self._nearby_cache[cell_id] = cached
         return [dict(r) for r in cached[:k]]
 
+    def site_key(self, cell_id: str):
+        """小区所在的（站点, 制式）。工单按这个范围判断是不是重复；不认识的小区返回它自己。"""
+        if not self.has_cell(cell_id):
+            return cell_id
+        row = self.topology.loc[cell_id]
+        return (row.site_id, row.rat)
+
     def site_cells(self, site_id: str, rat: str | None = None) -> list[str]:
         t = self.topology
         sel = t[t.site_id == site_id]

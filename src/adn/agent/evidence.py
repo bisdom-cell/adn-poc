@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 from .. import tools
@@ -16,7 +17,9 @@ NOISE_ALARMS = {"FAN_FAILURE", "HIGH_TEMPERATURE", "DOOR_OPEN", "POWER_SUPPLY_WA
 
 
 def collect_evidence(env: NetworkEnv, inc: Incident, max_focus: int = 3, lookback_hours: int = 120,
-                     max_cells: int = 12, recent_hours: float = 3) -> dict:
+                     max_cells: int = 12, recent_hours: float = 3, history_fn=None) -> dict:
+    """history_fn(area_cells) -> 本区域最近的处置记录（闭环自己的工单和下发记录，见 loop.ClosedLoop._history）。
+    不给时证据包和第 4 步完全一样。"""
     topo = env.topology
     focus = inc.top_cells(max_focus)
     in_inc = set(inc.cell_ids)
@@ -125,9 +128,24 @@ def collect_evidence(env: NetworkEnv, inc: Incident, max_focus: int = 3, lookbac
                                  old=ch[-1].get("old") if ch else None))
     overshooters.sort(key=lambda r: r["distance_km"])
 
+    # 9. 本区域最近的处置记录，以及最近一次处理完成之后的 KPI（只在闭环里、打开 reopen_history 时有）
+    extra: dict = {}
+    history = history_fn(area) if history_fn else []
+    if history:
+        extra["history"] = history
+        fixed = [pd.Timestamp(h["fixed_utc"]) for h in history if h.get("fixed_utc")]
+        if fixed:
+            since = max(fixed)
+            hours = float(np.clip((env.now - since) / pd.Timedelta(hours=1), 1.0, 24.0))
+            cells_pf = list(dict.fromkeys([*focus, *[h["diagnosis"]["cell"] for h in history
+                                                    if h.get("fixed_utc") and env.has_cell(h["diagnosis"]["cell"])]]))[:6]
+            extra["post_fix"] = dict(since_utc=since.isoformat(), hours=round(hours, 1),
+                                     cells=tools.get_kpi_summary(env, cells_pf, hours)["cells"])
+
     cells = [dict(cell_id=c["cell_id"], vendor=c["vendor"], score=c["score"], kpis=c["kpis"])
              for c in inc.cells[:max_cells]]
     return dict(
+        **extra,
         incident_id=inc.incident_id, rat=inc.rat, detected_at=inc.detected_at, window_hours=inc.window_hours,
         n_cells=len(inc.cells), sites=inc.sites, focus_cells=focus, cells=cells,
         more_cells=inc.cell_ids[max_cells:], onset=onset, onset_utc=onset_utc, kpi_summary=summary,

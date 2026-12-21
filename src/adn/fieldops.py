@@ -16,6 +16,7 @@ from .simulator import STEP_MIN
 
 REPAIR_HOURS = {"field_maintenance": 8.0, "transport": 4.0, "interference_hunting": 12.0}
 HUMAN_FIX_HOURS = 24.0
+RETURNED_NOTE = "现场排查没有发现本专业的问题"     # 退单时写在工单上的反馈；评测靠它数“白跑的工单”
 
 
 class FieldOps:
@@ -69,7 +70,7 @@ class FieldOps:
             sim.schedule(due, lambda s, job=job: self._run(job))
         if not handled and team != "optimization":
             due = sim.t + self._steps(self.repair_hours.get(team, 8.0))
-            sim.schedule(due, lambda s, t=ticket: self._feedback(t, "returned", "现场排查没有发现本专业的问题"))
+            sim.schedule(due, lambda s, t=ticket: self._feedback(t, "returned", RETURNED_NOTE))
 
     def _feedback(self, ticket: dict, status: str, note: str):
         """处理团队在工单系统里的反馈。Agent 能看到的只有这个。"""

@@ -102,13 +102,15 @@ def build_replay(env: NetworkEnv, loop, card: dict, watch, meta: dict | None = N
     cases = []
     for c in loop.cases:
         inc, d = c.incident, c.diagnosis
-        top = inc.cell_ids[0]
+        # 一个事件拆成几个根因时（第 5 步），每个案只展示自己负责的小区
+        mine = [x for x in inc.cell_ids if c.scope is None or x in c.scope] or list(inc.cell_ids)
+        top = mine[0]
         kp = inc.anomalies.get(top, {})
         kpis = sorted(kp, key=lambda k: -abs(kp[k]["z"]))[:MAX_SERIES_KPIS]
         kpis += [k for k in FILL_KPIS if k not in kpis][: MAX_SERIES_KPIS - len(kpis)]   # 异常指标不足三个时补上常看的
         until = min(env.now, (c.closed_at if c.closed_at is not None else env.now) + pd.Timedelta(hours=SERIES_TAIL_HOURS))
         hit = match_fault(d, faults)
-        primary = [f for f in faults if set(f["affected_cells"]) & set(inc.cell_ids)]
+        primary = [f for f in faults if set(f["affected_cells"]) & set(mine)]
         truth = hit or (primary[0] if primary else None)
         root_site = site_of(d.root_cause_cell)
         cases.append(dict(
@@ -116,9 +118,12 @@ def build_replay(env: NetworkEnv, loop, card: dict, watch, meta: dict | None = N
             acted_at=c.acted_at.isoformat() if c.acted_at is not None else None,
             closed_at=c.closed_at.isoformat() if c.closed_at is not None else None,
             state=c.state, outcome=c.outcome, merged_into=c.merged_into,
-            window_hours=inc.window_hours, n_cells=len(inc.cells), sites=list(inc.sites),
+            **({"sibling_of": c.sibling_of} if c.sibling_of else {}),
+            **({"previous": [dict(x, name=cause_name(x["type"])) for x in c.previous]} if c.previous else {}),
+            window_hours=inc.window_hours, n_cells=len(mine),
+            sites=[x for x in inc.sites if c.scope is None or x in {site_of(m) for m in mine}],
             root_site=root_site or site_of(top), top_cell=top,
-            cells=[dict(cell_id=x["cell_id"], kpis=x["kpis"]) for x in inc.cells[:6]],
+            cells=[dict(cell_id=x["cell_id"], kpis=x["kpis"]) for x in inc.cells if x["cell_id"] in mine][:6],
             diagnosis=dict(type=d.root_cause_type, name=cause_name(d.root_cause_type), cell=d.root_cause_cell,
                            confidence=d.confidence, summary=d.summary, evidence=d.evidence[:6], source=d.source),
             plan=dict(actions=[a.describe() for a in c.plan.actions], rationale=c.plan.rationale,
@@ -175,6 +180,14 @@ def case_timeline(case: dict) -> list[dict]:
     kinds = {e["action"]: e["kind"] for e in case.get("executed", [])}
     verdicts = {v["action"]: v for v in case.get("verdicts", [])}
     is_human = lambda v: (v or {}).get("team") == "optimization"  # noqa: E731
+
+    def ticket_channel(text: str) -> str:
+        """这张单派给了谁。重新诊断之后（第 5 步），案卷里的审核记录换成了新方案的，旧工单只能从动作描述里看团队。"""
+        v = verdicts.get(text)
+        if v is not None:
+            return "human" if is_human(v) else "field"
+        return "human" if text.startswith("派单给 optimization") else "field"
+
     phase, channel, rolled = None, None, False
     out: list[dict] = []
     for e in case.get("events", []):
@@ -184,7 +197,7 @@ def case_timeline(case: dict) -> list[dict]:
         elif ev == "executed":
             if kinds.get(text) == "create_ticket":
                 if phase != "observing":      # 同时有下发和派单时，以下发后的验证为准
-                    phase, channel = "ticketed", "human" if is_human(verdicts.get(text)) else "field"
+                    phase, channel = "ticketed", ticket_channel(text)
             else:
                 phase, channel = "observing", "auto"
         elif ev.startswith("gate_"):
@@ -226,6 +239,9 @@ def derive(run: dict) -> dict:
     """在导出的原始记录上补充页面要用的派生字段。只依赖 replay.json 本身，旧的运行结果也能重新渲染。"""
     for c in run["cases"]:
         c["timeline"] = case_timeline(c)
+        head = c.get("sibling_of") or c["case_id"]
+        c["siblings"] = [o["case_id"] for o in run["cases"]
+                         if o is not c and (o.get("sibling_of") or o["case_id"]) == head and (o.get("sibling_of") or c.get("sibling_of"))]
     for f in run["faults"]:
         start = pd.Timestamp(f["start_utc"])
         f["detected_utc"] = (start + pd.Timedelta(hours=f["mttd_h"])).isoformat() if f.get("mttd_h") is not None else None
