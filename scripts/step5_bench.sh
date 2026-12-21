@@ -16,8 +16,8 @@
 set -euo pipefail
 what=${1:?用法见脚本开头}
 
-DATASETS="s5a s5b"
-LOOP_SEEDS="61 71"
+DATASETS=${DATASETS:-"s5a s5b"}
+LOOP_SEEDS=${LOOP_SEEDS:-"61 71"}
 HARD="--unseen 6 --overlap 4 --stale-alarms 0.4 --coincident-changes 0.4 --alarm-delay 3 --changelog-loss 0.3"
 
 arm_args() { case $1 in
