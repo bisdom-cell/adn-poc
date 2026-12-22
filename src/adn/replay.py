@@ -120,6 +120,9 @@ def build_replay(env: NetworkEnv, loop, card: dict, watch, meta: dict | None = N
             state=c.state, outcome=c.outcome, merged_into=c.merged_into,
             **({"sibling_of": c.sibling_of} if c.sibling_of else {}),
             **({"previous": [dict(x, name=cause_name(x["type"])) for x in c.previous]} if c.previous else {}),
+            **({"spawned_from": c.spawned_from} if c.spawned_from else {}),
+            **({"attribution": {k: c.attribution[k] for k in ("independent", "cells", "probation", "settled", "text")}}
+               if c.attribution else {}),
             window_hours=inc.window_hours, n_cells=len(mine),
             sites=[x for x in inc.sites if c.scope is None or x in {site_of(m) for m in mine}],
             root_site=root_site or site_of(top), top_cell=top,

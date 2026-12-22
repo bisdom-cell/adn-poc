@@ -44,7 +44,8 @@ RAT_CFG = {
     "NR": dict(users=30, cap=160, bw=100, se=5.5, vol=60, mob=0.35),
 }
 
-PHYS_KEYS = ("ul_extra_db", "flap", "hw_down", "sleeping", "vswr_db", "sync_loss", "traffic_mult", "bh_limit")
+PHYS_KEYS = ("ul_extra_db", "flap", "hw_down", "sleeping", "vswr_db", "sync_loss", "traffic_mult", "bh_limit",
+             "dl_extra_db")   # dl_extra_db：额外的下行干扰（dB）。只有第 6 步的评测考题会设置它，见 stress.py
 # 小区个体偏置在这个范围内属于日常调整，落在切换迟滞的余量里，不影响切换时机；超出的部分才会改变切换早晚
 CIO_HO_DEADBAND_DB = 3.0
 
@@ -284,7 +285,7 @@ class NetworkSimulator:
             sync_nb += _sigmoid((1.6 * m.isd[s] - m.D[s]) / (0.2 * m.isd[s]))
         sync_nb[sync] = 0
         I = I + 1.0 * sync_nb
-        sinr = 16 - 10 * np.log10(1 + 6 * I) - 10 * cov_def - 8 * sync
+        sinr = 16 - 10 * np.log10(1 + 6 * I) - 10 * cov_def - 8 * sync - ph["dl_extra_db"]
         cqi = np.clip(2 + 0.55 * (sinr + 2) + rng.normal(0, 0.3, n), 1, 15)
         util_raw = users / cfg["cap"] * (10 / cqi) ** 0.6
         util = np.minimum(util_raw, 1.0)

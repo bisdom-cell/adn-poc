@@ -318,13 +318,16 @@ tr.pick:hover td { background: var(--inset); }
     verify_no_effect: '验证：无效', verify_regressed: '验证：变差', rolled_back: '回滚', rollback_failed: '回滚失败',
     merged: '并案', skipped: '跳过', closed: '关闭', still_degraded: '仍未恢复',
     rerouted: '程序改派', rechecked: '复查新告警', rediagnosed: '重新诊断',
+    attributed: '周边异常：与本次动作无关', not_attributed: '周边异常：不能证明无关', attribution_confirmed: '观察期结束',
+    attribution_refuted: '依据被推翻，补回滚', rollback_skipped: '不回滚',
   };
   const RESOLVED = { auto: 'Agent 自动修复', field: '派单，现场修复', human: '转人工后修复', redispatch: '转人工后改派，现场修复' };
   const RES_CH = { auto: 'auto', field: 'field', human: 'human', redispatch: 'human' };
   const DECISION = { approve: '放行', reject: '拒绝', defer: '推迟', needs_approval: '需人工批准' };
   const TICKET = { open: '处理中', work_done: '反馈已处理', returned: '被退回', closed: '已关闭' };
-  const STAGE = { diagnose: '诊断', plan: '决策' };
-  const TAG = { unseen: '没见过的类型', overlap: '故障叠加', stale_alarm: '带无关的旧告警', coincident_change: '带无关的变更' };
+  const STAGE = { diagnose: '诊断', plan: '决策', attribution1: '验证时另行诊断', attribution2: '验证时另行诊断' };
+  const TAG = { unseen: '没见过的类型', overlap: '故障叠加', stale_alarm: '带无关的旧告警', coincident_change: '带无关的变更',
+    chained: '紧跟着一次下发出现（构造的考题）' };
 
   // ---------------------------------------------------------------- 状态
   let RUNS = [];
@@ -686,7 +689,9 @@ tr.pick:hover td { background: var(--inset); }
       h('p', { text: d.summary }),
       d.evidence.length ? h('ul', null, d.evidence.map(e => h('li', { text: e }))) : null,
       (c.previous || []).map(p => h('p', { class: 'kv', text: `${fmt(T(p.time_utc))} 出现新告警后重新诊断。原结论：${p.name || p.type}，根因小区 ${p.cell || '-'}，置信度 ${num(p.confidence, 2)}` })),
-      c.siblings && c.siblings.length ? h('p', { class: 'kv', text: `同一个事件里还有别的独立根因，各自立案、各自过安全门：${c.siblings.join('、')}` }) : null));
+      c.siblings && c.siblings.length ? h('p', { class: 'kv', text: `同一个事件里还有别的独立根因，各自立案、各自过安全门：${c.siblings.join('、')}` }) : null,
+      c.spawned_from ? h('p', { class: 'kv', text: `这些小区的异常是验证 ${c.spawned_from} 的处置效果时发现的，判定与那次下发无关，另行立案` }) : null,
+      c.attribution ? h('p', { class: 'kv', text: c.attribution.text }) : null));
 
     if (S.truth) {
       left.push(h('div', { class: 'blk' }, h('h3', { text: '对照真值（系统运行时看不到）' }),

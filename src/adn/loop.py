@@ -11,6 +11,10 @@
 第 5 步在流程上加了五处改动，各有一个开关（flow.FlowPolicy），缺省打开；全部关掉时与第 4 步逐条一致：
 一个事件可以拆成多个独立根因分别处置、被安全门拒绝后由程序决定转给谁、立案时参考本区域最近的处置记录、
 验证时不把动作之前就有的异常算作新增、转人工之后才看到新告警时重新诊断。
+
+第 6 步改的是验证环节（开关 FlowPolicy.verify_attribution，关掉后与第 5 步逐条一致）：动作目标自己的指标
+恢复了、周边却有别的小区异常时，先分清这些异常是不是本次动作带来的。能证明无关的另外立案，原来的动作保留；
+证明不了的照旧回滚。靠“另行诊断”保留下来的动作处在观察期：另立的案之后被证明判错了，就把原来的动作补回滚。
 """
 from __future__ import annotations
 
@@ -26,7 +30,7 @@ from .agent.evidence import collect_evidence
 from .agent.incidents import Incident, build_incidents
 from .agent.schema import ROOT_CAUSES, Action, Diagnosis, Plan, category_of
 from .env import NetworkEnv
-from .flow import HUMAN_TEAM, FlowPolicy, route
+from .flow import HUMAN_TEAM, FlowPolicy, independent_cause, own_fault_signature, route
 from .safety import FLAP_ALARM, HARD_ALARMS, WRITE_KINDS, SafetyGate, Verdict
 from .tools import call_tool
 
@@ -76,6 +80,9 @@ class Case:
     rediagnosed: int = 0                                 # 因为迟到的告警重新诊断过几次
     previous: list[dict] = field(default_factory=list)   # 被重新诊断替换掉的旧结论
     fixed_at: pd.Timestamp | None = None                 # 问题实际被处理掉的时刻（处置记录里用）
+    # ---- 第 6 步新增
+    attribution: dict | None = None                      # 验证时对动作目标之外的异常做的归因：结论、依据、涉及的小区、另立的案
+    spawned_from: str | None = None                      # 本案的小区是验证哪个案时发现的（它的动作目标之外的异常）
 
     def log(self, now: pd.Timestamp, event: str, detail: str = ""):
         self.events.append(dict(time_utc=now.isoformat(), event=event, detail=detail))
@@ -90,7 +97,9 @@ class Case:
             events=self.events,
             **({"sibling_of": self.sibling_of} if self.sibling_of else {}),
             **({"scope": sorted(self.scope)} if self.scope is not None else {}),
-            **({"previous_diagnoses": self.previous} if self.previous else {}))
+            **({"previous_diagnoses": self.previous} if self.previous else {}),
+            **({"attribution": self.attribution} if self.attribution else {}),
+            **({"spawned_from": self.spawned_from} if self.spawned_from else {}))
 
 
 class ClosedLoop:
@@ -105,6 +114,10 @@ class ClosedLoop:
         self.cycles: list[dict] = []
         self._fixed_at: dict[str, pd.Timestamp] = {}     # 小区 -> 最近一次修复时间
         self._quiet_until: dict[str, pd.Timestamp] = {}  # 小区 -> 在此之前不立案
+        # 第 6 步：验证环节已经诊断过、本周期要立案的事件；本周期从验证里放回检测的小区 -> 原案编号
+        self._prediagnosed: list[tuple] = []
+        self._released: dict[str, str] = {}
+        self._vseq = 0
         self._log = log or (lambda s: None)
 
     # ------------------------------------------------------------------ 入口
@@ -126,15 +139,18 @@ class ClosedLoop:
         self._say(now, f"===== 周期开始，网络时间 {now:%m-%d %H:%M} UTC")
         self._verify(summary)
         self._check_tickets(summary)
+        if self.flow.verify_attribution:
+            self._check_probation(summary)
         self._retry_deferred()
         if self.flow.late_alarm_rediagnosis:
             self._recheck_alarms(summary)
         growth: set[str] = set()
         incidents = self._detect(growth)
-        summary["n_degraded_incidents"] = len(incidents)
+        summary["n_degraded_incidents"] = len(incidents) + len(self._prediagnosed)
         summary["traffic_growth_cells"] = sorted(growth)
-        if incidents:
+        if incidents or self._prediagnosed:
             self._handle(incidents, summary)
+        self._released = {}
         self.cycles.append(summary)
         return summary
 
@@ -157,6 +173,9 @@ class ClosedLoop:
         found: list[Incident] = []
         taken_cells: set[str] = set()
         taken_sites: set[tuple[str, str]] = set()
+        for inc, *_ in self._prediagnosed:     # 验证环节已经诊断过的事件，本周期直接立案，不重复检测
+            taken_cells |= set(inc.cell_ids)
+            taken_sites |= {(s, inc.rat) for s in inc.sites}
         for w in self.cfg.windows:
             for inc in build_incidents(self.env, w, exclude_cells=self._excluded(w), traffic_growth=growth):
                 sites = {(s, inc.rat) for s in inc.sites}
@@ -186,8 +205,11 @@ class ClosedLoop:
                 results = list(ex.map(diagnose, incidents))
         else:
             results = [diagnose(i) for i in incidents]
+        results = self._prediagnosed + results
+        self._prediagnosed = []
 
         for inc, ev, diag, trace in results:
+            origin = next((self._released[c] for c in inc.cell_ids if c in self._released), None)
             # 一个事件里的每个独立根因各立一个案：各出各的方案，各过各的安全门，各自验证
             findings = diag.findings() if self.flow.multi_cause else [diag]
             scopes = self._scopes(inc, findings) if len(findings) > 1 else [None]
@@ -203,8 +225,14 @@ class ClosedLoop:
                 self.cases.append(case)
                 opened.append(case)
                 summary["opened"].append(case.case_id)
+                case.spawned_from = origin
+                for parent in self.cases:      # 靠这个事件的诊断结论保留了变更的案：新案的结局决定它们的观察期
+                    att = parent.attribution
+                    if att and att["independent"] and inc.incident_id in att["incidents"]:
+                        att["linked"].append(case.case_id)
                 if k == 0:
-                    case.log(now, "detected", f"{inc.rat}，{len(inc.cells)} 个小区劣化，窗口 {inc.window_hours:g} 小时，最严重 {inc.cell_ids[0]}")
+                    case.log(now, "detected", f"{inc.rat}，{len(inc.cells)} 个小区劣化，窗口 {inc.window_hours:g} 小时，最严重 {inc.cell_ids[0]}"
+                             + (f"；这些异常是验证 {origin} 时在它的动作目标之外发现的，判定与那次动作无关，另行立案" if origin else ""))
                 else:
                     case.log(now, "detected", f"事件 {inc.incident_id} 里的第 {k + 1} 个独立根因（主案 {opened[0].case_id}），"
                                               f"涉及 {len(cells)} 个小区：{'、'.join(sorted(cells)[:6])}")
@@ -406,7 +434,9 @@ class ClosedLoop:
         elif ok:
             self.gate.record_execution(env, a, case.incident.incident_id, change_id)
         case.executed.append(dict(action=a.describe(), kind=a.kind, cell_id=a.cell_id, change_id=change_id, ok=ok,
-                                  detail=r.get("error", "")))
+                                  detail=r.get("error", ""),
+                                  **{k: v for k, v in (("param", a.param), ("value", a.value), ("target", a.target))
+                                     if v is not None and a.kind in WRITE_KINDS}))
         case.log(now, "executed" if ok else "execute_failed", a.describe() + (f"：{r['error']}" if not ok else ""))
 
     def _escalate(self, case: Case, why: str):
@@ -510,10 +540,11 @@ class ClosedLoop:
             keys |= {(r.cell_id, r.kpi) for r in tab.itertuples()}
         return keys - set(self._before(case))
 
-    def _mark_fixed(self, case: Case, when: pd.Timestamp):
+    def _mark_fixed(self, case: Case, when: pd.Timestamp, skip: frozenset | set = frozenset()):
         case.fixed_at = when
         for c in case.watch:
-            self._fixed_at[c] = when
+            if c not in skip:      # skip：另有问题、要放回检测的小区（第 6 步）
+                self._fixed_at[c] = when
 
     def _verify(self, summary: dict):
         env, now, cfg = self.env, self.env.now, self.cfg
@@ -528,10 +559,28 @@ class ClosedLoop:
             v = res["verdict"]
             text = (f"处置前异常分 {res['score_before']}，现在 {res['score_after']}，新增异常分 {res['score_new']}；"
                     f"{res['recovered']} 项恢复，{res['still']} 项仍异常，{res['nodata']} 项无数据")
-            case.log(now, "verify_" + v, text)
+            # 第 6 步：动作目标自己恢复了、别的小区却有异常时，先分清这些异常是不是本次动作带来的
+            att = self._attribute(case, hours) if self.flow.verify_attribution and v not in ("resolved", "inconclusive") else None
+            kept = att is not None and att["independent"]
+            if kept:
+                case.log(now, "attributed", att["text"])
+                case.log(now, "verify_resolved", f"{text}；动作目标的指标已恢复，目标之外的异常另案处理")
+                res = dict(res, verdict="resolved", assessed=v)
+            else:
+                case.log(now, "verify_" + v, text)
+                if att is not None:
+                    case.log(now, "not_attributed", att["text"])
+            if att is not None:
+                case.attribution = att
+                res = dict(res, attribution=dict(independent=att["independent"], cells=att["cells"]))
             summary["verified"].append(dict(case_id=case.case_id, **res))
             load_related = category_of(case.diagnosis.root_cause_type) == "traffic"
-            if v == "resolved":
+            if kept:
+                case.state, case.outcome, case.closed_at = "resolved", "auto_resolved", now
+                self._mark_fixed(case, case.acted_at, skip=set(att["cells"]))
+                self._say(now, f"{case.case_id} 验证通过：动作目标已恢复，周边 {len(att['cells'])} 个小区的异常与本次动作无关，"
+                               f"保留变更，另案处理")
+            elif v == "resolved":
                 case.state, case.outcome, case.closed_at = "resolved", "auto_resolved", now
                 self._mark_fixed(case, case.acted_at)
                 self._say(now, f"{case.case_id} 验证通过，KPI 已恢复，闭环完成")
@@ -551,17 +600,244 @@ class ClosedLoop:
             else:
                 self._rollback(case)
                 case.outcome = "rolled_back"
-                self._escalate(case, f"自动处置{'无效' if v == 'no_effect' else '后 KPI 变差'}（{text}），已回滚")
+                note = f"。{att['text']}" if att is not None else ""
+                self._escalate(case, f"自动处置{'无效' if v == 'no_effect' else '后 KPI 变差'}（{text}），已回滚{note}")
 
-    def _rollback(self, case: Case):
+    # ------------------------------------------------------------------ 第 6 步：验证归因
+    def _writes(self, case: Case) -> list[Action]:
+        """本案实际下发成功的写操作。"""
+        return [Action(e["kind"], e["cell_id"], e.get("param"), e.get("value"), e.get("target"))
+                for e in case.executed if e["ok"] and e["kind"] in WRITE_KINDS]
+
+    def _own_and_others(self, case: Case, window_hours: float, targets: set[str]) -> dict:
+        """把验证范围里的异常分成两部分：动作目标小区自己的，和目标之外的小区上还在的、新出的。
+
+        own_ok：动作目标自己恢复了（立案时目标小区上的异常全部消失、没有新的异常，并且全案至少有一项指标恢复）。
+        others：{小区: {指标: {current, baseline, z, new}}}，new=False 表示立案时就有、现在还在。
+        hits：others 里每个小区当前全部的异常指标（包括立案之前就有的），用来看症状特征。
+        """
+        env = self.env
+        before = self._before(case)
+        tab = anomaly.detect(env.pm, env.now, window_hours, cells=sorted(self._assess_cells(case)), all_rows=True)
+        rows = {(r.cell_id, r.kpi): r for r in tab.itertuples()}
+        recovered = own_still = own_nodata = 0
+        own_new = 0.0
+        others: dict[str, dict] = {}
+
+        def note(key, r, new):
+            others.setdefault(key[0], {})[key[1]] = dict(current=float(r.current), baseline=float(r.baseline),
+                                                         z=round(float(r.z), 1), new=new)
+
+        for key in before:
+            r = rows.get(key)
+            missing = r is None or r.current != r.current
+            if key[0] in targets:
+                own_nodata += missing
+                own_still += (not missing) and bool(r.hit)
+            elif not missing and r.hit:
+                note(key, r, False)
+            recovered += (not missing) and not r.hit
+        for key, r in rows.items():
+            if r.hit and key not in before and key not in case.pre_existing and r.kpi in SERVICE_KPIS:
+                if key[0] in targets:
+                    own_new += min(abs(r.z), 30.0)
+                else:
+                    note(key, r, True)
+        hits = {c: {k: dict(current=float(r.current), baseline=float(r.baseline), z=round(float(r.z), 1))
+                    for (cc, k), r in rows.items() if cc == c and r.hit} for c in others}
+        return dict(own_ok=recovered > 0 and own_still == 0 and own_nodata == 0 and own_new < 10,
+                    recovered=recovered, others=others, hits=hits)
+
+    def _attribute(self, case: Case, window_hours: float) -> dict | None:
+        """动作目标之外的小区上还在的、新出的异常，是不是这次动作带来的。
+
+        只在动作目标自己的指标已经恢复时才判断；不满足这个前提返回 None，完全按原来的规则处理。
+        逐个小区找“与本次动作无关”的依据，三种依据任意一种成立即可：
+        1. 小区带着只能是它自己出了问题的症状（flow.own_fault_signature）。
+        2. 小区已经在另一个在办事件的处理范围里，那个事件的结论通过 flow.independent_cause。
+        3. 把其余的小区放开、就地聚合成事件、另行诊断一次，结论通过 flow.independent_cause。
+        所有小区都有依据才算无关（independent=True）：保留变更，第 3 种情况下诊断过的事件直接立案。
+        有一个小区没有依据就返回 independent=False，交回原来的规则（通常是回滚）。
+        """
+        env, now = self.env, self.env.now
+        writes = self._writes(case)
+        targets = {a.cell_id for a in writes}
+        if not writes:
+            return None
+        split = self._own_and_others(case, window_hours, targets)
+        others = split["others"]
+        if not split["own_ok"] or not others:
+            return None
+        pol = self.gate.policy
+        judge = lambda d: independent_cause(d, writes, pol.min_confidence,   # noqa: E731
+                                            tuple({"adn-agent", *pol.protected_operators}))
+        basis: list[dict] = []
+        failed: list[str] = []
+        linked: list[str] = []
+        rest: set[str] = set()
+        free: set[str] = set()          # 放回检测的小区
+        reused: set[str] = set()        # 用到的、本周期前面的验证已经另行诊断过的事件
+        pending = {c: item for item in self._prediagnosed for c in item[0].cell_ids}
+        for cell in sorted(others):
+            sig = own_fault_signature(split["hits"][cell])
+            holder = next((o for o in self.cases if o is not case and o.state in ACTIVE and cell in o.watch), None)
+            if sig:
+                basis.append(dict(cells=[cell], how="signature", detail=f"{cell} {sig}，对别的小区调整参数造成不了"))
+                if holder is None:
+                    free.add(cell)
+            elif holder is not None:
+                ok, why = judge(holder.diagnosis)
+                if ok:
+                    basis.append(dict(cells=[cell], how="covered", case_id=holder.case_id,
+                                      detail=f"{cell} 已经在 {holder.case_id} 的处理范围里：{why}"))
+                    if holder.case_id not in linked:
+                        linked.append(holder.case_id)
+                else:
+                    failed.append(f"{cell} 在 {holder.case_id} 的处理范围里，但{why}")
+            elif cell in pending:
+                # 同一个周期里前一个案的验证刚为这个小区另行诊断过：用同一个结论，不重复诊断
+                inc, _, diag, _ = pending[cell]
+                ok, why = judge(self._finding_for(inc, diag, cell))
+                if ok:
+                    basis.append(dict(cells=[cell], how="diagnosis", incident_id=inc.incident_id, detail=f"{cell}：{why}"))
+                    reused.add(inc.incident_id)
+                else:
+                    failed.append(f"{cell}：{why}")
+            else:
+                rest.add(cell)
+                free.add(cell)
+        queued: list[tuple] = []
+        spent: list[tuple] = []
+        if rest and not failed:
+            excl = self._excluded(window_hours) - free
+            incs = [i for i in build_incidents(env, window_hours, exclude_cells=excl) if set(i.cell_ids) & rest]
+            loose = rest - {c for i in incs for c in i.cell_ids}
+            if loose:
+                failed.append(f"{'、'.join(sorted(loose))} 的异常没有形成可以诊断的事件")
+            elif len(incs) > self.flow.max_attribution_incidents:
+                failed.append(f"周边的异常分成了 {len(incs)} 个事件，超过一次验证另行诊断的上限")
+            else:
+                changes = {c.get("change_id"): c for c in env.changes()}
+                mine = [changes[e["change_id"]] for e in case.executed if e["ok"] and e.get("change_id") in changes]
+                for inc in incs:
+                    self._vseq += 1
+                    inc.incident_id = f"INC-{pd.Timestamp(now):%m%d%H}-V{self._vseq:02d}"
+                    ev = collect_evidence(env, inc, history_fn=self._history if self.flow.reopen_history else None)
+                    ev["verification"] = dict(
+                        case_id=case.case_id, acted_utc=case.acted_at.isoformat(), cells=sorted(targets),
+                        actions=[a.describe() for a in writes],
+                        changes=[{k: c.get(k) for k in ("time_utc", "cell_id", "param", "old", "new", "operator")} for c in mine])
+                    diag, trace = self.diagnoser.diagnose(env, inc, ev)
+                    spent.append((inc, diag, trace))
+                    for cell in sorted(rest & set(inc.cell_ids)):
+                        ok, why = judge(self._finding_for(inc, diag, cell))
+                        if ok:
+                            basis.append(dict(cells=[cell], how="diagnosis", incident_id=inc.incident_id, detail=f"{cell}：{why}"))
+                        else:
+                            failed.append(f"{cell}：{why}")
+                    queued.append((inc, ev, diag, trace))
+        head = (f"动作目标（{'、'.join(sorted(targets))}）的指标已恢复。目标之外有 {len(others)} 个小区存在异常："
+                f"{'、'.join(sorted(others)[:6])}{'等' if len(others) > 6 else ''}。")
+        out = dict(time_utc=now.isoformat(), independent=not failed, cells=sorted(others), basis=basis, failed=failed,
+                   linked=linked, incidents=[], probation=False, settled=None)
+        if failed:
+            # 没有成立：另行诊断花掉的用量记在本案上，诊断过程留在案卷里
+            for n, (inc, diag, trace) in enumerate(spent, 1):
+                case.diagnosis.usage = _add_usage(case.diagnosis.usage, diag.usage)
+                case.traces[f"attribution{n}"] = trace
+            out["text"] = head + "不能证明与本次动作无关：" + "；".join(dict.fromkeys(failed)) + "。按原来的规则处理"
+            return out
+        # 靠诊断结论保留的进观察期（靠症状特征的不进）：这些事件立案之后，案的结局决定观察期怎么结束
+        out["probation"] = any(b["how"] != "signature" for b in basis)
+        out["incidents"] = sorted(reused | {inc.incident_id for inc, *_ in queued})
+        self._prediagnosed += queued
+        for cell in free:
+            self._released.setdefault(cell, case.case_id)
+        out["text"] = (head + "判定与本次动作无关：" + "；".join(dict.fromkeys(b["detail"] for b in basis))
+                       + "。保留变更，这些小区另案处理"
+                       + ("；另案的结论之后被推翻时，把本次动作补回滚" if out["probation"] else ""))
+        return out
+
+    def _finding_for(self, inc: Incident, diag: Diagnosis, cell: str) -> Diagnosis:
+        """一个事件的诊断里，负责这个小区的是哪一个根因（一个事件可以报多个独立根因）。"""
+        findings = diag.findings() if self.flow.multi_cause else [diag]
+        if len(findings) == 1:
+            return findings[0]
+        scopes = self._scopes(inc, findings)
+        return findings[next((i for i, sc in enumerate(scopes) if cell in sc), 0)]
+
+    def _check_probation(self, summary: dict):
+        """靠诊断结论判定“与本次动作无关”而保留下来的动作：那个结论之后被证明不对，就把动作补回滚。
+
+        推翻的标志只认明确的反馈：另立的案自己的处置无效被回滚了，或者它的工单被专业团队退回、处理完也没有恢复。
+        被推翻时，当初那些小区如果已经没有异常，就不必再动；仍然异常才补回滚并转人工。
+        另立的案全部正常结束，观察期结束。
+        """
+        now = self.env.now
+        by_id = {c.case_id: c for c in self.cases}
+        for case in self.cases:
+            att = case.attribution
+            if not att or not att.get("independent") or not att.get("probation") or att.get("settled"):
+                continue
+            linked = []
+            for cid in att["linked"]:
+                c = by_id[cid]
+                while c.merged_into and c.merged_into in by_id:
+                    c = by_id[c.merged_into]
+                linked.append(c)
+            bad = next((c for c in linked if c.outcome == "rolled_back" or c.reviewed), None)
+            if bad is None:
+                if linked and all(c.state not in ACTIVE and c.state != "new" for c in linked):
+                    att["settled"] = "confirmed"
+                    case.log(now, "attribution_confirmed", f"另案（{'、'.join(c.case_id for c in linked)}）已经正常结束，观察期结束，变更保留")
+                continue
+            d = bad.diagnosis
+            why = (f"另案 {bad.case_id}（{d.root_cause_type} @ {d.root_cause_cell or '-'}）"
+                   + ("的自动处置无效、已回滚" if bad.outcome == "rolled_back" else "的工单被退回，或者处理完之后没有恢复"))
+            still = self._still_anomalous(att["cells"])
+            if not still:
+                att["settled"] = "refuted_but_recovered"
+                case.log(now, "attribution_confirmed", f"{why}，但当初那 {len(att['cells'])} 个小区现在已经没有异常，变更保留")
+                continue
+            att["settled"] = "refuted"
+            case.log(now, "attribution_refuted", f"{why}；当初判定与本次动作无关的 {len(att['cells'])} 个小区里还有 {len(still)} 个仍然异常"
+                                                 f"（{'、'.join(still[:4])}）。判定的依据不成立，把本次动作补回滚")
+            self._rollback(case, only_current=True)
+            case.outcome, case.closed_at = "rolled_back", None
+            summary.setdefault("deferred_rollbacks", []).append(case.case_id)
+            self._escalate(case, f"下发后周边出现的异常当时判定与本次动作无关，现在依据被推翻（{why}），已把本次动作补回滚，请人工复核")
+
+    def _still_anomalous(self, cells: list[str]) -> list[str]:
+        """这些小区里，最近一个观察窗口内业务质量指标仍然异常的。"""
+        tab = anomaly.detect(self.env.pm, self.env.now, self.cfg.observe_hours, cells=sorted(cells))
+        return sorted({r.cell_id for r in tab.itertuples() if r.kpi in SERVICE_KPIS})
+
+    def _rollback(self, case: Case, only_current: bool = False):
+        """only_current=True（补回滚）：参数在这之后又被别人改过的，不动它。"""
         env, now = self.env, self.env.now
         for e in reversed(case.executed):
             if not e["ok"] or not e["change_id"] or e["kind"] == "reset_cell":
+                continue
+            if only_current and not self._still_in_effect(e):
+                case.log(now, "rollback_skipped", f"{e['action']}：这个参数之后又被改过，不回滚")
                 continue
             r = call_tool(env, "rollback_change", dict(change_id=e["change_id"], dry_run=False))
             case.log(now, "rolled_back" if "error" not in r else "rollback_failed", e["action"] + (f"：{r.get('error')}" if "error" in r else ""))
         self.gate.record_rollback(env)
         self._say(now, f"{case.case_id} 处置无效，已回滚")
+
+    def _still_in_effect(self, e: dict) -> bool:
+        """这一次下发的值现在是不是还在生效（之后没有被别的变更覆盖）。"""
+        env = self.env
+        rec = next((c for c in env.changes() if c.get("change_id") == e["change_id"]), None)
+        if rec is None:
+            return False
+        cfg = env.config(rec["cell_id"])
+        if rec["param"] == "neighbor_add":
+            return rec["new"] in cfg["neighbors"]
+        if rec["param"] == "neighbor_remove":
+            return rec["old"] not in cfg["neighbors"]
+        return cfg["params"].get(rec["param"]) == rec["new"]
 
     def _check_tickets(self, summary: dict):
         """已派单的事件：KPI 恢复了就关单；没恢复就看工单系统里处理团队的反馈。

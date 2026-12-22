@@ -38,6 +38,7 @@ class NetworkEnv:
         self._labels = labels  # 仅供评测脚本使用，工具层不读取
         self.tickets: list[dict] = []
         self.on_ticket = None  # 仿真里“现场处理”的钩子（见 fieldops.py），Agent 不可见
+        self.on_write = None   # 仿真里“闭环下发之后世界怎么反应”的钩子（见 stress.py，只有评测考题用），Agent 不可见
         self.perturb = None          # 观测扰动（见 perturb.py）：只影响 Agent 侧看到的告警和变更日志
         self.scheduled: dict = {}    # 在线环境实际排上的基础故障和难题数量（见 generate.build_scenario）
         self._nearby_cache: dict[str, list[dict]] = {}
@@ -218,25 +219,30 @@ class NetworkEnv:
         if not self.sim:
             raise ReadOnlyError("当前是离线数据集模式，不能下发配置")
 
+    def _wrote(self, rec: dict) -> dict:
+        if self.on_write:
+            self.on_write(rec)
+        return rec
+
     def apply_cm_change(self, cell_id, param, value, operator="adn-agent", reason=""):
         self._need_live()
-        return self.sim.apply_cm_change(cell_id, param, value, operator, reason)
+        return self._wrote(self.sim.apply_cm_change(cell_id, param, value, operator, reason))
 
     def add_neighbor(self, cell_id, target, operator="adn-agent", reason=""):
         self._need_live()
-        return self.sim.add_neighbor(cell_id, target, operator, reason)
+        return self._wrote(self.sim.add_neighbor(cell_id, target, operator, reason))
 
     def remove_neighbor(self, cell_id, target, operator="adn-agent", reason=""):
         self._need_live()
-        return self.sim.remove_neighbor(cell_id, target, operator, reason)
+        return self._wrote(self.sim.remove_neighbor(cell_id, target, operator, reason))
 
     def reset_cell(self, cell_id, operator="adn-agent", reason=""):
         self._need_live()
-        return self.sim.reset_cell(cell_id, operator, reason)
+        return self._wrote(self.sim.reset_cell(cell_id, operator, reason))
 
     def rollback(self, change_id, operator="adn-agent"):
         self._need_live()
-        return self.sim.rollback(change_id, operator)
+        return self._wrote(self.sim.rollback(change_id, operator))
 
     def create_ticket(self, cell_id: str, team: str, summary: str, evidence: str = "") -> dict:
         t = dict(ticket_id=f"TT{len(self.tickets) + 1:05d}", time_utc=self.now.isoformat(), cell_id=cell_id,

@@ -145,9 +145,28 @@ def render_history(ev: dict) -> str:
     return _section("本区域最近的处置记录（系统自己的工单和下发记录）", out)
 
 
+def render_verification(ev: dict) -> str:
+    """第 6 步：本事件是验证另一个案的处置效果时，在它的动作目标之外发现的。把来历和要回答的问题告诉诊断方。
+    只出现在这一种事件里，系统提示词不变，所以其他事件的输入和第 5 步完全相同。"""
+    v = ev.get("verification")
+    if not v:
+        return ""
+    recs = "；".join(f"{short_time(c['time_utc'])} {c['cell_id']} 的 {c['param']} 由 {c.get('old')} 改为 {c.get('new')}（{c.get('operator')}）"
+                    for c in v.get("changes") or [])
+    return _section("本事件的来历", (
+        f"这些小区的异常是在验证 {v['case_id']} 的处置效果时发现的。{v['case_id']} 在 {short_time(v['acted_utc'])} 下发了："
+        f"{'；'.join(v['actions'])}。" + (f"变更日志里对应的记录：{recs}。" if recs else "") +
+        f"下发之后，被修改的小区（{'、'.join(v['cells'])}）自己的指标已经恢复，而本事件的小区出现了新的异常，或者一直没有恢复。\n"
+        "请判断本事件的根因。如果就是那次下发造成的（起始时间、范围和被改动的参数对得上），root_cause_cell 填被修改的小区，"
+        "并把那次下发填进 suspect_change；如果是另一个独立的故障，按它自己的直接证据照常诊断。"
+        "系统会根据你的结论决定保留还是回滚那次下发：证据不足时选 unknown，不要勉强归因。"))
+
+
 def render_brief(ev: dict) -> str:
     """只有范围和劣化小区清单，供自主模式使用。"""
     parts = [render_scope(ev), _section("劣化小区（按严重度排序）", render_cells(ev))]
+    if render_verification(ev):
+        parts.insert(1, render_verification(ev))
     if render_history(ev):
         parts.append(render_history(ev))
     return "\n\n".join(parts)
@@ -156,6 +175,8 @@ def render_brief(ev: dict) -> str:
 def render_evidence(ev: dict) -> str:
     """标准证据包 -> 给模型看的文本。空的环节明确写“无”，让模型知道这一项查过了。"""
     parts = [render_scope(ev), _section("劣化小区（按严重度排序）", render_cells(ev))]
+    if render_verification(ev):
+        parts.insert(1, render_verification(ev))
     parts.append(_section("重点小区的全部 KPI（基线→当前）", "\n".join(
         f"{r['cell_id']}: {pair_text(r['current'], r['baseline'])}" for r in ev["kpi_summary"])))
     if ev.get("kpi_recent"):

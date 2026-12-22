@@ -8,7 +8,14 @@
 - verify_snapshot        验证时不把动作之前就已经存在的异常算作“新增”。
 - late_alarm_rediagnosis 已经转人工的事件，之后才看到新的告警时重新诊断一次。
 
-缺省全部打开。FlowPolicy.step4() 全部关掉，行为与第 4 步完全一致，用来在同一份数据上做前后对比。
+第 6 步加了一个开关：
+
+- verify_attribution     验证时，动作目标以外的小区上还在的、新出的异常，先分清是不是这次动作带来的。
+                         能证明无关的另外立案，原来的动作保留；证明不了的照旧回滚。判断规则见 own_fault_signature
+                         和 independent_cause：模型的诊断只是证据之一，保留还是回滚由这里的确定性规则决定。
+
+缺省全部打开。FlowPolicy.step5() 只关掉第 6 步的开关，FlowPolicy.step4() 全部关掉，行为分别与第 5 步、第 4 步
+逐条一致，用来在同一份数据上做前后对比。
 安全门本身的两条新规则在 safety.SafetyPolicy 里，对应的关法是 SafetyPolicy.step4()。
 
 这个模块里的函数都是确定性的，不调用模型，也不读取故障真值。
@@ -39,14 +46,22 @@ class FlowPolicy:
     late_alarm_rediagnosis: bool = True
     history_hours: float = 96.0        # 往前看多久的处置记录
     max_rediagnoses: int = 1           # 每个事件最多因为迟到的告警重新诊断几次
+    # ---- 第 6 步
+    verify_attribution: bool = True    # 验证时先分清：动作目标之外的异常是不是这次动作带来的
+    max_attribution_incidents: int = 2  # 一次验证最多为周边的异常另行诊断几个事件；再多就按解释不了处理
 
     @classmethod
     def step4(cls) -> "FlowPolicy":
-        return cls(False, False, False, False, False)
+        return cls(False, False, False, False, False, verify_attribution=False)
+
+    @classmethod
+    def step5(cls) -> "FlowPolicy":
+        """第 5 步的流程：只关掉第 6 步的验证归因。"""
+        return cls(verify_attribution=False)
 
     def any(self) -> bool:
         return any((self.program_routing, self.multi_cause, self.reopen_history, self.verify_snapshot,
-                    self.late_alarm_rediagnosis))
+                    self.late_alarm_rediagnosis, self.verify_attribution))
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -178,3 +193,61 @@ def route(diag: Diagnosis, plan: Plan, verdicts: list[Verdict], site_of=None) ->
     if d.kind == "tickets" and not d.escalate and not d.tickets and not d.existing:
         d.escalate = "方案里没有可执行的动作"
     return d
+
+
+# ---------------------------------------------------------------- 第 6 步：验证归因
+# 上行底噪抬升到这个幅度，说明小区自己受到了外部干扰（或时钟失步的交叉干扰）。对别的小区调参数只会通过话务
+# 的重新分布影响上行，量级是 1 到 3 dB。门限和规则诊断器判上行干扰用的一致；现网要按实际的底噪分布校准
+UL_NOISE_RISE_DB = 5.0
+# 这些参数会改变小区之间的话务分布：调整之后周边小区变得拥塞，可能就是这次调整造成的
+LOAD_SHIFTING_PARAMS = frozenset({"mlb_enabled", "e_tilt_deg", "tx_power_dbm", "a3_offset_db", "hysteresis_db",
+                                  "cio_db", "ttt_ms"})
+
+
+def own_fault_signature(kpis: dict[str, dict]) -> str | None:
+    """这个小区现在的异常里，有没有“只能是它自己出了问题”的症状。有就返回一句说明，没有返回 None。
+
+    kpis 是这个小区当前异常的指标：{指标: {current, baseline, ...}}。目前认两种症状，它们不在任何一种
+    参数调整的影响范围里（安全门的参数白名单不含管理状态，所以闭环不可能把别的小区弄退服）：
+    - 可用率下降：小区自己退服或者间歇性中断（硬件、传输、被闭塞）。
+    - 上行底噪大幅抬升：外部干扰或时钟失步。
+    有这种症状的小区，接入、掉线、速率跟着变差是它的后果，整个小区都按“另有原因”处理。
+    """
+    a = kpis.get("availability")
+    if a is not None and a["current"] < a["baseline"]:
+        return f"可用率从 {a['baseline']:.1%} 降到 {a['current']:.1%}"
+    u = kpis.get("ul_noise")
+    if u is not None and u["current"] - u["baseline"] >= UL_NOISE_RISE_DB:
+        return f"上行底噪抬升 {u['current'] - u['baseline']:.1f} dB"
+    return None
+
+
+def independent_cause(finding: Diagnosis, writes: list[Action], min_confidence: float = 0.7,
+                      protected_operators: tuple[str, ...] = ("adn-agent",)) -> tuple[bool, str]:
+    """验证时在动作目标之外发现了异常，另行诊断得到 finding。它能不能证明这些异常与本次动作（writes）无关。
+
+    返回 (能不能, 原因)。要同时满足：是一个确定的根因、置信度达到自动下发的门槛、根因不在刚改过的小区上、
+    指出的肇事变更不是闭环自己的下发，并且这类根因不是本次动作可能带出来的：
+    - 刚改过 PCI，周边诊断出 PCI 冲突：按本次动作的副作用处理，不管诊断把根因指给了谁。
+    - 刚做过会搬移话务的调整（负载均衡、功率、下倾角、切换参数），周边诊断出拥塞：同样按副作用处理。
+    任何一条不满足都返回 False：解释不了的，交回原来的规则（通常是回滚）。
+    """
+    t = finding.root_cause_type
+    name = ROOT_CAUSES.get(t, (t,))[0]
+    targets = {a.cell_id for a in writes}
+    where = f"{name}（{t}）@ {finding.root_cause_cell or '-'}，置信度 {finding.confidence}"
+    if t in ("unknown", "no_fault"):
+        return False, f"另行诊断没有找到原因（{where}）"
+    if finding.confidence < min_confidence:
+        return False, f"另行诊断的置信度不够（{where}，门槛 {min_confidence}）"
+    if finding.root_cause_cell in targets:
+        return False, f"另行诊断把根因指回了刚修改过的小区（{where}）"
+    cited = finding.cited_change or {}
+    if cited and (cited.get("operator") in protected_operators or cited.get("cell_id") in targets):
+        return False, f"另行诊断指出的肇事变更就是闭环自己的下发（{where}）"
+    params = {a.param for a in writes if a.kind == "set_param"}
+    if t == "pci_conflict" and "pci" in params:
+        return False, f"刚修改过 PCI，周边出现的 PCI 冲突按本次动作的副作用处理（{where}）"
+    if t == "congestion" and params & LOAD_SHIFTING_PARAMS:
+        return False, f"刚做过会搬移话务的调整，周边出现的拥塞按本次动作的副作用处理（{where}）"
+    return True, f"另行诊断为{where}，根因不在本次修改的小区上"

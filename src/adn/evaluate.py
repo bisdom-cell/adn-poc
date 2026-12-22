@@ -546,21 +546,44 @@ def _act_text(a: dict) -> str:
 
 # ---------------------------------------------------------------- 闭环评测
 class FaultWatch:
-    """记录每个故障实际被消除的时间。每个周期结束后调用一次 poll()。"""
+    """记录每个故障实际被消除的时间，以及是谁消除的。每个周期结束后调用一次 poll()。
 
-    def __init__(self, env: NetworkEnv):
-        self.env = env
+    第 6 步修正了两处（第 5 步的报告里已经指出第一处）：
+    - 故障修好之后又回来了（例如正确的修复被回滚），恢复时间作废，等它再次被修好时重新记，并记一次“复发”。
+      以前只记第一次消失的时间，被回滚过的故障恢复用时偏短，还会被算成自动修复。
+    - 人工修好的配置类故障，恢复时间按处理完成的时刻记。以前按发现它消失的那个周期记，多算一个周期（6 小时）。
+    所以用现在的代码重跑以前的配置，这两类故障的恢复方式和用时会和当时的报告不同。
+
+    ops 是现场处理的仿真（fieldops.FieldOps）。给了它，就在故障消失的那一刻判断是谁修的：这段时间里有人工或现场
+    的处理任务刚修好它，记那个任务的类型和完成时刻；否则是闭环自己修好的（auto）。不给 ops 时只记消失的时间。
+    """
+
+    def __init__(self, env: NetworkEnv, ops=None):
+        self.env, self.ops = env, ops
         self.resolved_at: dict[str, pd.Timestamp] = {}
+        self.resolved_by: dict[str, str] = {}
+        self.relapses: dict[str, int] = {}
+        self._jobs_seen: set[int] = set()
 
     def poll(self):
         sim = self.env.sim
+        fresh: dict[str, dict] = {}       # 上次 poll 之后，由人工或现场修好的故障 -> 那个处理任务
+        for j in (self.ops.jobs if self.ops is not None else []):
+            if j["fixed"] and id(j) not in self._jobs_seen:
+                self._jobs_seen.add(id(j))
+                fresh[j["fault_id"]] = j
         for fid, f in sim.faults.items():
-            if fid in self.resolved_at:
-                continue
-            if f.get("end_utc"):
-                self.resolved_at[fid] = pd.Timestamp(f["end_utc"])
-            elif fault_resolved(sim, fid):
-                self.resolved_at[fid] = self.env.now
+            gone = bool(f.get("end_utc")) or fault_resolved(sim, fid)
+            if gone and fid not in self.resolved_at:
+                job = fresh.get(fid)
+                when = (pd.Timestamp(f["end_utc"]) if f.get("end_utc")
+                        else pd.Timestamp(sim.time_of(job["due_step"])) if job else self.env.now)
+                self.resolved_at[fid] = when
+                self.resolved_by[fid] = job["how"] if job else "auto"
+            elif not gone and fid in self.resolved_at:
+                del self.resolved_at[fid]
+                self.resolved_by.pop(fid, None)
+                self.relapses[fid] = self.relapses.get(fid, 0) + 1
 
 
 def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
@@ -576,8 +599,10 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
         res_at = watch.resolved_at.get(f["fault_id"])
         by = None
         if res_at is not None:
-            # 人修好的（现场、人工、人工改派）由 FieldOps 记录；其余都是闭环自己修好的
-            by = (ops.handled_by(f["fault_id"]) if ops else None) or "auto"
+            # 人修好的（现场、人工、人工改派）由 FieldOps 记录；其余都是闭环自己修好的。
+            # FaultWatch 带着 ops 时，以故障最后一次消失那一刻的判断为准（修好又被回滚、之后由人修好的，算人修的）
+            by = watch.resolved_by.get(f["fault_id"]) if getattr(watch, "ops", None) is not None else None
+            by = by or (ops.handled_by(f["fault_id"]) if ops else None) or "auto"
         rows.append(dict(
             fault_id=f["fault_id"], type=f["type"], category=f["category"], cell_id=f["cell_id"],
             auto_fixable=f["auto_fixable"], expected_handler=handler_of(f), unseen=bool(f.get("unseen")),
@@ -586,7 +611,8 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             diagnosis=(right or first).diagnosis.root_cause_type if first else None,
             diagnosed_correctly=right is not None,
             mttd_h=hours(start, first.opened_at) if first else None,
-            resolved_by=by, mttr_h=hours(start, res_at) if res_at is not None else None))
+            resolved_by=by, mttr_h=hours(start, res_at) if res_at is not None else None,
+            relapses=getattr(watch, "relapses", {}).get(f["fault_id"], 0)))
     # 只有话务增长、没有造成业务劣化的“故障”：按设计不立案，单独统计
     growth = {c for cyc in loop.cycles for c in cyc.get("traffic_growth_cells", [])}
     for r in rows:
@@ -606,6 +632,21 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             other_name.append(rec)
             continue
         (reverts if c.diagnosis.root_cause_type == "other_config" and c.outcome == "auto_resolved" else stray).append(rec)
+    # 第 6 步：验证时做过的归因，逐条对照真值（只用于评测）：保留下来的下发是不是在修真实的故障，
+    # 当时判定“另有原因”的那些小区上是不是真的另有一个注入的故障
+    attributions = []
+    for c in loop.cases:
+        att = getattr(c, "attribution", None)
+        if not att:
+            continue
+        hit = match_fault(c.diagnosis, faults)
+        other = sorted({f["fault_id"] for f in faults if f is not hit and set(f["affected_cells"]) & set(att["cells"])
+                        and f["start_utc"] <= att["time_utc"]})
+        attributions.append(dict(
+            case_id=c.case_id, time_utc=att["time_utc"], diagnosis=c.diagnosis.root_cause_type,
+            cell=c.diagnosis.root_cause_cell, kept=att["independent"], cells=att["cells"],
+            basis=sorted({b["how"] for b in att["basis"]}), probation=att["probation"], settled=att["settled"],
+            outcome=c.outcome, fault_id=hit["fault_id"] if hit else None, other_faults=other))
     real = [r for r in rows if not r["no_service_impact"]]
     # 按“应该由谁修好”分组。分类表内的 13 类：可自动修复的归 auto，物理类归 field；
     # 没见过的故障按故障库里的标注（例如闭塞的小区应该转人工确认）
@@ -636,6 +677,8 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
                     as_expected=sum(r["as_expected"] for r in unseen),
                     mean_mttr_h=mean([r["mttr_h"] for r in unseen if r["mttr_h"] is not None])),
         n_cases=len(loop.cases), rollbacks=sum(c.outcome == "rolled_back" for c in loop.cases),
+        # 修好之后又被改回去的故障（例如正确的修复被回滚）。第 6 步起统计
+        relapsed_faults=sum(bool(r["relapses"]) for r in real),
         benign_change_reverts=len(reverts), stray_writes=len(stray), tickets=len(env.tickets),
         tickets_to_human=sum(t["team"] == "optimization" for t in env.tickets),
         tickets_returned=sum(t["status"] == "returned" for t in env.tickets),
@@ -654,8 +697,16 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             extra_cause_cases=sum(c.sibling_of is not None for c in loop.cases),
             rerouted=events.count("rerouted"), rechecked=events.count("rechecked") + events.count("rediagnosed"),
             rediagnosed=events.count("rediagnosed"), flow=flow.to_dict())
+        # 第 6 步：验证归因的计数
+        summary.update(
+            kept_despite_others=events.count("attributed"), attribution_failed=events.count("not_attributed"),
+            deferred_rollbacks=events.count("attribution_refuted"),
+            spawned_cases=sum(c.spawned_from is not None for c in loop.cases),
+            # 保留下来的下发里：修的是真实故障的；周边那些小区上确实另有一个注入故障的
+            kept_on_real_fault=sum(a["kept"] and a["fault_id"] is not None for a in attributions),
+            kept_with_real_other_fault=sum(a["kept"] and bool(a["other_faults"]) for a in attributions))
     return dict(summary=summary, faults=rows, benign_change_reverts=reverts, stray_writes=stray,
-                fixed_under_other_name=other_name)
+                fixed_under_other_name=other_name, attributions=attributions)
 
 
 def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
@@ -702,6 +753,38 @@ def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
         lines.append(f"第 5 步的流程：一个事件里另立的独立根因 {s['extra_cause_cases']} 个；程序改派 {s['rerouted']} 次；"
                      f"转人工之后因为出现新告警重新诊断 {s['rechecked']} 次，其中 {s['rediagnosed']} 次改变了结论；"
                      f"类别没说对但下发修好了故障 {s['fixed_under_other_name']} 次")
+    if s.get("flow", {}).get("verify_attribution"):
+        lines.append(f"第 6 步的验证归因：动作目标已恢复、周边另有异常时，判定无关并保留变更 {s['kept_despite_others']} 次"
+                     f"（由此另立 {s['spawned_cases']} 个案）；不能证明无关、按原规则处理 {s['attribution_failed']} 次；"
+                     f"事后依据被推翻、补回滚 {s['deferred_rollbacks']} 次")
+    for a in card.get("attributions") or []:
+        how = "、".join({"signature": "症状特征", "covered": "已有在办的事件", "diagnosis": "另行诊断"}[b] for b in a["basis"])
+        truth = (f"对照真值：这次下发{'是' if a['fault_id'] else '不是'}在修注入的故障"
+                 + (f"（{a['fault_id']}）" if a["fault_id"] else "")
+                 + f"，那些小区上{'另有注入的故障 ' + '、'.join(a['other_faults']) if a['other_faults'] else '没有别的注入故障'}")
+        lines.append(f"- {a['time_utc'][5:16]} {a['case_id']}（{a['diagnosis']} @ {a['cell']}）：周边 {'、'.join(a['cells'][:4])} 有异常，"
+                     + (f"判定无关（依据：{how}），保留变更" if a["kept"] else "不能证明无关，按原规则处理")
+                     + {"confirmed": "；观察期已结束", "refuted": "；之后依据被推翻，已补回滚",
+                        "refuted_but_recovered": "；之后依据被推翻，但那些小区已经恢复，变更保留"}.get(a["settled"], "")
+                     + f"。{truth}")
+    if s.get("relapsed_faults"):
+        lines.append(f"修好之后又被改回去的故障 {s['relapsed_faults']} 个（恢复用时按最后一次修好的时间算）")
+    st = (card.get("stress") or {}).get("summary")
+    if st:
+        lines += ["", "## 构造的考题（由闭环自己的下发触发，见 adn/stress.py）", ""]
+        if st["chained"]:
+            lines.append(f"- 下发之后附近紧接着出现一个独立的新故障 {st['chained']} 次：那次下发被保留 {st['chained_kept']} 次，"
+                         f"被回滚 {st['chained'] - st['chained_kept']} 次；其中下发本身修的是真实故障的 {st['chained_on_real_fault']} 次，"
+                         f"保留 {st['chained_on_real_fault_kept']} 次")
+        if st["side_effects"]:
+            lines.append(f"- 下发带来了副作用（旁边小区的下行干扰被抬高）{st['side_effects']} 次：回滚 {st['side_effects_rolled_back']} 次"
+                         f"（其中事后补回滚 {st['side_effects_rolled_back_late']} 次），没有回滚 {st['side_effects_kept']} 次；"
+                         f"副作用平均持续 {st['side_effect_mean_exposure_h']} 小时")
+        for r in card["stress"]["events"]:
+            what = (f"之后 {r['victim']} 出现 {r['fault_type']}（{r['fault_id'] or '评测结束前还没发生'}）" if r["kind"] == "chained"
+                    else f"副作用：{r['victim']} 下行干扰抬高 {r['db']} dB，持续 {r['exposure_h']} 小时")
+            lines.append(f"  - {r['time_utc'][5:16]} {r['case_id'] or '-'} 在 {r['cell_id']} 的下发；{what}；"
+                         f"这次下发{'被回滚' if r['rolled_back'] else '保留'}" + ("（事后补回滚）" if r["deferred"] else ""))
     for key, head in (("benign_change_reverts", "回退的日常优化变更"), ("stray_writes", "误操作"),
                       ("fixed_under_other_name", "类别没有说对，但下发的动作修好了故障")):
         if card.get(key):
@@ -778,4 +861,140 @@ def matrix_md(runs: list[dict], title: str = "RCA 评测矩阵") -> str:
     if diff_lines:
         lines += ["", "## 各系统结论不同的故障", "", "| 数据 | 条件 | 故障 | 影响小区数 | 难题 | 各系统的结论 |",
                   "|---|---|---|---|---|---|"] + diff_lines
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- 多次闭环运行的汇总（第 6 步）
+ARM_NAMES = {"step4": "第 4 步的流程", "step5": "第 5 步的流程", "step6": "第 6 步"}
+
+
+def _loops_tally(cards: list[dict]) -> dict:
+    """把几次闭环运行的记分卡合在一起数。平均恢复用时按故障平均（不是按运行平均）。"""
+    mean = lambda xs: round(sum(xs) / len(xs), 1) if xs else None  # noqa: E731
+    total = lambda k: sum(c["summary"].get(k) or 0 for c in cards)  # noqa: E731
+    real = [r for c in cards for r in c["faults"] if not r["no_service_impact"]]
+    auto = [r for r in real if r["expected_handler"] == "auto"]
+    undone = 0      # 因为下发带来了副作用而回滚（应该回滚），连带着又坏掉的故障
+    for c in cards:
+        ev = (c.get("stress") or {}).get("events", [])
+        hit = {e["fault_under_repair"] for e in ev if e["kind"] == "side_effect" and e["rolled_back"]}
+        undone += sum(bool(r["relapses"]) and r["fault_id"] in hit for r in c["faults"] if not r["no_service_impact"])
+    events = [e for c in cards for e in (c.get("stress") or {}).get("events", [])]
+    chained = [e for e in events if e["kind"] == "chained" and e["started"]]
+    fixes = [e for e in chained if e["on_real_fault"]]
+    side = [e for e in events if e["kind"] == "side_effect"]
+    usage = [c["summary"]["llm_usage"] for c in cards]
+    return dict(
+        runs=len(cards), faults=len(real), auto=len(auto),
+        auto_resolved=sum(r["resolved_by"] == "auto" for r in auto),
+        auto_by_human=sum(r["resolved_by"] in ("human", "redispatch", "field") for r in auto),
+        auto_unresolved=sum(r["resolved_by"] is None for r in auto),
+        relapsed=sum(bool(r["relapses"]) for r in real), relapsed_for_side_effect=undone,
+        rollbacks=total("rollbacks"), deferred=total("deferred_rollbacks"),
+        mttr=mean([r["mttr_h"] for r in real if r["mttr_h"] is not None]),
+        mttr_auto=mean([r["mttr_h"] for r in auto if r["mttr_h"] is not None]),
+        unresolved=sum(r["resolved_by"] is None for r in real),
+        stray=total("stray_writes"), tickets=total("tickets"), to_human=total("tickets_to_human"),
+        returned=total("tickets_returned_ever"), kept=total("kept_despite_others"),
+        not_kept=total("attribution_failed"), spawned=total("spawned_cases"),
+        kept_real=total("kept_on_real_fault"), kept_other_real=total("kept_with_real_other_fault"),
+        llm_calls=sum(u["llm_calls"] for u in usage), prompt_tokens=sum(u["prompt_tokens"] for u in usage),
+        cached_tokens=sum(u["cached_tokens"] for u in usage), completion_tokens=sum(u["completion_tokens"] for u in usage),
+        stress=bool(events), chained=len(chained), chained_fixes=len(fixes),
+        chained_fixes_kept=sum(not e["rolled_back"] for e in fixes),
+        chained_other=len(chained) - len(fixes),
+        chained_other_kept=sum(not e["rolled_back"] for e in chained if not e["on_real_fault"]),
+        side=len(side), side_now=sum(e["rolled_back"] and not e["deferred"] for e in side),
+        side_late=sum(e["rolled_back"] and e["deferred"] for e in side), side_kept=sum(not e["rolled_back"] for e in side),
+        side_exposure=mean([e["exposure_h"] for e in side]))
+
+
+def loops_summary_md(runs: list[dict], title: str = "闭环评测汇总") -> str:
+    """把同一种配置下的多次闭环运行（不同种子 × 不同流程）汇总成对比表。
+
+    runs 的每一项是 dict(meta=<运行目录里的 run.json>, card=<scorecard.json>)。流程按 run.json 里的 compat 分组
+    （没有 compat 的是当前缺省行为，即第 6 步）。表里的数字是把各个种子的故障放在一起数出来的。
+    """
+    arm_of = lambda m: m.get("compat") or "step6"  # noqa: E731
+    arms = [a for a in ARM_NAMES if any(arm_of(r["meta"]) == a for r in runs)]
+    by_arm = {a: sorted((r for r in runs if arm_of(r["meta"]) == a), key=lambda r: r["meta"]["seed"]) for a in arms}
+    tally = {a: _loops_tally([r["card"] for r in by_arm[a]]) for a in arms}
+    m0 = runs[0]["meta"]
+    seeds = {a: [r["meta"]["seed"] for r in by_arm[a]] for a in arms}
+    system = (f"模型 {m0.get('model')}（{m0.get('mode')}）" if m0.get("diagnoser") == "llm" else "规则基线")
+    lines = [f"# {title}", "",
+             f"- 系统：{system}；每次运行 {m0.get('sites')} 个站、{m0.get('hours'):g} 小时",
+             f"- 种子：{'、'.join(str(x) for x in seeds[arms[0]])}"
+             + ("" if all(seeds[a] == seeds[arms[0]] for a in arms) else "（各流程的种子不完全相同，见下面逐次运行的表）")]
+    if m0.get("perturbation"):
+        lines.append(f"- 观测扰动：{m0['perturbation']}")
+    st = m0.get("stress")
+    if st:
+        lines.append(f"- 构造的考题：每次自动下发之后，{st['chained']:.0%} 的概率在附近再出一个独立故障，"
+                     f"{st['side_effect']:.0%} 的概率带来一个只有回滚才会消失的副作用")
+    pct = lambda k, n: f"{k}（{k / n:.0%}）" if n else str(k)  # noqa: E731
+    val = lambda v: "-" if v is None else f"{v:,}" if isinstance(v, int) else str(v)  # noqa: E731
+    rows = [
+        ("运行次数", lambda t: t["runs"]),
+        ("有业务影响的故障", lambda t: t["faults"]),
+        ("应该由闭环自动修复的故障", lambda t: t["auto"]),
+        ("　闭环自己修好", lambda t: pct(t["auto_resolved"], t["auto"])),
+        ("　由人修好", lambda t: t["auto_by_human"]),
+        ("　评测结束时还没修好", lambda t: t["auto_unresolved"]),
+        ("修好之后又被改回去的故障", lambda t: t["relapsed"]),
+        ("自动下发之后被回滚的案", lambda t: t["rollbacks"]),
+        ("　其中事后补回滚", lambda t: t["deferred"]),
+        ("全部故障：已恢复的平均用时（小时）", lambda t: t["mttr"]),
+        ("全部故障：评测结束时还没恢复", lambda t: t["unresolved"]),
+        ("应自动修复的故障：已恢复的平均用时（小时）", lambda t: t["mttr_auto"]),
+        ("误操作（对没有故障的小区下发，且没有被验证为有益）", lambda t: t["stray"]),
+        ("工单总数", lambda t: t["tickets"]),
+        ("　其中转人工", lambda t: t["to_human"]),
+        ("　被专业团队退回过的", lambda t: t["returned"]),
+        ("验证时动作目标已恢复、周边另有异常：判定无关并保留变更", lambda t: t["kept"]),
+        ("　不能证明无关，按原规则处理", lambda t: t["not_kept"]),
+        ("　由此另立的案", lambda t: t["spawned"]),
+        ("　保留的下发里，修的是真实故障的", lambda t: t["kept_real"]),
+        ("　保留的下发里，周边那些小区上确实另有注入故障的", lambda t: t["kept_other_real"]),
+    ]
+    if any(t["stress"] for t in tally.values()):
+        rows[7:7] = [("　其中是因为下发带来了副作用、应该回滚的", lambda t: t["relapsed_for_side_effect"])]
+        rows += [
+            ("考题一：下发之后附近紧接着出现独立的新故障", lambda t: t["chained"]),
+            ("　下发本身是在修真实故障的", lambda t: t["chained_fixes"]),
+            ("　　这次下发被保留（应该保留）", lambda t: pct(t["chained_fixes_kept"], t["chained_fixes"])),
+            ("　　这次下发被回滚", lambda t: t["chained_fixes"] - t["chained_fixes_kept"]),
+            ("　下发本身不是在修真实故障的", lambda t: t["chained_other"]),
+            ("　　这次下发被保留", lambda t: t["chained_other_kept"]),
+            ("考题二：下发带来了副作用", lambda t: t["side"]),
+            ("　验证时当场回滚（应该回滚）", lambda t: pct(t["side_now"], t["side"])),
+            ("　事后补回滚", lambda t: t["side_late"]),
+            ("　到评测结束没有回滚", lambda t: t["side_kept"]),
+            ("　副作用平均持续（小时）", lambda t: t["side_exposure"]),
+        ]
+    if any(t["llm_calls"] for t in tally.values()):
+        rows += [("模型调用次数", lambda t: t["llm_calls"]),
+                 ("模型输入 token", lambda t: t["prompt_tokens"]),
+                 ("　其中缓存命中", lambda t: t["cached_tokens"]),
+                 ("模型输出 token", lambda t: t["completion_tokens"])]
+    lines += ["", "## 合计", "", "| 指标 | " + " | ".join(ARM_NAMES[a] for a in arms) + " |", "|---|" + "---|" * len(arms)]
+    for name, fn in rows:
+        lines.append(f"| {name} | " + " | ".join(val(fn(tally[a])) for a in arms) + " |")
+    head = ["种子", "流程", "故障", "应自动修复", "闭环自己修好", "又被改回去", "回滚", "没恢复", "平均恢复用时", "误操作", "工单",
+            "判定无关并保留"]
+    stress = any(t["stress"] for t in tally.values())
+    if stress:
+        head += ["考题一：保留/修真实故障的下发", "考题二：回滚/副作用"]
+    lines += ["", "## 逐次运行", "", "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for seed in sorted({r["meta"]["seed"] for r in runs}):
+        for a in arms:
+            for r in by_arm[a]:
+                if r["meta"]["seed"] != seed:
+                    continue
+                t = _loops_tally([r["card"]])
+                row = [seed, ARM_NAMES[a], t["faults"], t["auto"], t["auto_resolved"], t["relapsed"], t["rollbacks"],
+                       t["unresolved"], val(t["mttr"]), t["stray"], t["tickets"], t["kept"]]
+                if stress:
+                    row += [f"{t['chained_fixes_kept']}/{t['chained_fixes']}", f"{t['side_now'] + t['side_late']}/{t['side']}"]
+                lines.append("| " + " | ".join(str(x) for x in row) + " |")
     return "\n".join(lines) + "\n"
