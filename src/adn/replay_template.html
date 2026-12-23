@@ -800,9 +800,11 @@ tr.pick:hover td { background: var(--inset); }
     const marks = [];
     const fault = S.truth && c.truth && r.faultById[c.truth.fault_id];
     if (fault && fault._start >= ts[0]) marks.push({ t: fault._start, label: '故障发生', cls: ' truth-m' });
+    let before = null;                    // 状态没变就不重复标（例如转人工之后，回滚试验有了结论）
     c.timeline.forEach(x => {
       const label = x.phase === 'observing' ? '下发' : x.phase === 'ticketed' ? (x.channel === 'human' ? '转人工' : '派单') : x.phase === 'done' ? '恢复' : x.phase === 'open' ? '立案' : null;
-      if (label && x._t >= ts[0] && x._t <= ts[ts.length - 1]) marks.push({ t: x._t, label, cls: '' });
+      if (label && label !== before && x._t >= ts[0] && x._t <= ts[ts.length - 1]) marks.push({ t: x._t, label, cls: '' });
+      before = label;
     });
     let lastX = -1e9, rowY = 0;
     marks.sort((a, b) => a.t - b.t).forEach(mk => {
