@@ -103,6 +103,16 @@ class SafetyGate:
     def record_rollback(self, env: NetworkEnv):
         self.rollbacks.append(env.now)
 
+    def forgive_rollback(self, when: pd.Timestamp) -> bool:
+        """when 那一次回滚后来证明没有必要（第 8 步：回滚试验说明周边的异常与下发无关），不再计入熔断。
+
+        熔断防的是“自动下发接连出错”。下发没有错、只是当时分不清才撤掉的，不是出错；算进去的话，恰恰会拦住把它
+        重新下发的那一步。"""
+        if when in self.rollbacks:
+            self.rollbacks.remove(when)
+            return True
+        return False
+
     def _recent(self, env: NetworkEnv, hours: float) -> list[dict]:
         since = env.now - pd.Timedelta(hours=hours)
         return [j for j in self.journal if j["time"] > since]

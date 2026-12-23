@@ -14,9 +14,9 @@ adn-sim generate 时指定。matrix 把多次 rca 评测的结果汇总成一张
 
 第 5 步改了安全门的两条规则和诊断之后的流程（见 adn/flow.py、adn/safety.py），第 6 步改了验证环节
 （动作目标之外的异常先归因，再决定保留还是回滚），第 7 步修了归因的两处问题（核对异常开始的时间、把回滚当作一次试验），
-缺省使用新的。
-加 --compat step6 只关掉第 7 步的改动，--compat step5 再关掉第 6 步的，--compat step4 回到第 4 步的安全门、流程和提示词，
-用来在同一份数据上做前后对比。
+第 8 步减少误回滚（症状没有恢复时，能证明改对了的修复保留下来），缺省使用新的。
+加 --compat step7 只关掉第 8 步的改动，--compat step6 再关掉第 7 步的，--compat step5 再关掉第 6 步的，--compat step4
+回到第 4 步的安全门、流程和提示词，用来在同一份数据上做前后对比。
 loop 还可以加几类由下发触发的考题（--chained-faults、--side-effects、--masked-effects、--side-effect-delay，
 见 adn/stress.py），用来考验证环节。
 """
@@ -43,7 +43,7 @@ from .safety import SafetyGate, SafetyPolicy
 from .stress import ActionStress
 
 
-LATEST = "step7"     # 缺省行为对应的步骤
+LATEST = "step8"     # 缺省行为对应的步骤
 
 
 def _components(a):
@@ -232,8 +232,9 @@ def main(argv=None) -> int:
         p.add_argument("--min-confidence", type=float, default=0.7, help="自动下发要求的最低诊断置信度")
         p.add_argument("--standing-alarm-days", type=float,
                        help="实验性：低级别硬件告警持续超过这么多天后，不再阻止本站的参数调整（缺省不开）")
-        p.add_argument("--compat", choices=("step4", "step5", "step6"),
-                       help="用以前的行为，做前后对比：step6=只关掉第 7 步的改动；step5=再关掉第 6 步对验证环节的改动；"
+        p.add_argument("--compat", choices=("step4", "step5", "step6", "step7"),
+                       help="用以前的行为，做前后对比：step7=只关掉第 8 步的改动；step6=再关掉第 7 步的改动；"
+                            "step5=再关掉第 6 步对验证环节的改动；"
                             "step4=用第 4 步的安全门、流程和提示词（之后的改动全部关掉）")
         p.add_argument("--workers", type=int, default=4, help="并行诊断的事件数")
         p.add_argument("--out", help="结果输出目录")

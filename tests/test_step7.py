@@ -532,12 +532,12 @@ def test_delayed_side_effect_never_appears_when_the_change_is_gone_before_it_sta
 
 # ---------------------------------------------------------------- 命令行、汇总、提示词、回放、评测脚本
 def test_presets_and_compat_switches():
-    s7, s6 = FlowPolicy().to_dict(), FlowPolicy.step6().to_dict()
+    s7, s6 = FlowPolicy.step7().to_dict(), FlowPolicy.step6().to_dict()
     assert {k for k in s7 if s7[k] != s6[k]} == {"onset_check", "probation_by_cell", "trial_rollback"}
     assert all(s7[k] and not s6[k] for k in ("onset_check", "probation_by_cell", "trial_rollback"))
-    ns = argparse.Namespace(compat=None, autonomy="auto", min_confidence=0.7, standing_alarm_days=None, diagnoser="rules",
+    ns = argparse.Namespace(compat="step7", autonomy="auto", min_confidence=0.7, standing_alarm_days=None, diagnoser="rules",
                             planner="template", mode="guided")
-    assert agent_cli._components(ns)[3] == FlowPolicy() and agent_cli.LATEST == "step7"
+    assert agent_cli._components(ns)[3] == FlowPolicy.step7()       # 缺省行为是哪一步，见 test_step8
 
 
 def test_summary_groups_old_runs_without_an_arm_as_step6(alibi):

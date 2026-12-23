@@ -216,6 +216,9 @@ class NetworkSimulator:
         p["mlb"] = np.array([bool(c.params["mlb_enabled"]) for c in cells])
         p["locked"] = np.array([c.params["admin_state"] == "LOCKED" for c in cells])
         p["pci"] = np.array([c.params.get("pci", -1) for c in cells])
+        d = RAT_DEFAULTS[m.rat]      # 每个小区规划的功率和下倾角：覆盖是按它设计的，偏离它才会出问题
+        for k in ("tx_power_dbm", "e_tilt_deg"):
+            p["plan_" + k] = np.array([c.plan.get(k, d[k]) for c in cells], dtype=float)
         ph = {k: np.array([float(self.phys[cid].get(k, 1.0 if k == "traffic_mult" else 0.0)) for cid in m.ids])
               for k in PHYS_KEYS}
         ph["reset_outage_s"] = np.array([float(self.phys[cid].get("reset_outage_s", 0)) for cid in m.ids])
@@ -241,7 +244,7 @@ class NetworkSimulator:
         return out
 
     def _step_layer(self, rat, m: LayerModel, diurnal, t0) -> pd.DataFrame:
-        rng, cfg, d = self.rng, RAT_CFG[rat], RAT_DEFAULTS[rat]
+        rng, cfg = self.rng, RAT_CFG[rat]
         p, ph, miss = self._gather(m)
         n = m.n
         hw = ph["hw_down"] > 0
@@ -250,7 +253,7 @@ class NetworkSimulator:
 
         # --- 覆盖：功率、下倾角决定覆盖半径
         p_eff = p["tx_power_dbm"] - ph["vswr_db"]
-        reach = m.isd * 0.75 * 10 ** ((p_eff - d["tx_power_dbm"]) / 35) * (1 + 0.12 * (d["e_tilt_deg"] - p["e_tilt_deg"]))
+        reach = m.isd * 0.75 * 10 ** ((p_eff - p["plan_tx_power_dbm"]) / 35) * (1 + 0.12 * (p["plan_e_tilt_deg"] - p["e_tilt_deg"]))
         reach = np.clip(reach, 0.05, None)
         reach[off] = 0.0
         cov_def = np.clip(1 - reach / (0.7 * m.isd), 0, 1)

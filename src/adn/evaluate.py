@@ -528,7 +528,8 @@ def rca_report_md(res: dict, title: str = "RCA 评测") -> str:
 
 
 GROUP_NAMES = {"all": "全部故障", "known": "分类表内的故障", "unseen": "没见过的故障", "plain": "没有附加难题的故障",
-               "overlap": "故障叠加", "stale_alarm": "带无关的长期告警", "coincident_change": "带无关的日常变更"}
+               "overlap": "故障叠加", "stale_alarm": "带无关的长期告警", "coincident_change": "带无关的日常变更",
+               "planned_offset": "旁边有按规划就偏离典型值的小区"}
 OUTCOME_NAMES = {"handled": "处置正确", "shadowed": "被同事件的另一个故障盖住", "to_human": "转人工",
                  "wrong_ticket": "派错团队", "wrong_write": "错误下发", "no_action": "没有有效动作", "undetected": "未立案"}
 
@@ -620,18 +621,20 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
     # 没有对应注入故障的下发：回退了带来轻微劣化的日常变更（验证通过）算有益，其余算误操作
     reverts, stray, other_name = [], [], []
     auto_fixed_cells = {r["cell_id"] for r in rows if r["resolved_by"] == "auto"}
+    good = ("auto_resolved", "corrected")      # corrected（第 8 步）：有改对了的证据，只是症状另有原因
     for c in loop.cases:
         wrote = [e for e in c.executed if e["ok"] and e["kind"] in WRITE_KINDS]
         if not wrote or match_fault(c.diagnosis, faults):
             continue
         rec = dict(case_id=c.case_id, diagnosis=c.diagnosis.root_cause_type, cell=c.diagnosis.root_cause_cell,
-                   actions=[e["action"] for e in wrote], outcome=c.outcome)
-        if c.outcome == "auto_resolved" and c.diagnosis.root_cause_cell in auto_fixed_cells:
+                   actions=[e["action"] for e in wrote], outcome=c.outcome,
+                   in_effect=any(e["kind"] != "reset_cell" and e["change_id"] and loop._still_in_effect(e) for e in wrote))
+        if c.outcome in good and c.diagnosis.root_cause_cell in auto_fixed_cells:
             # 类别没有说对（不在真值接受的答案里），但下发的动作确实修好了这个小区上的真实故障，
             # 例如把诊断指出的那一次变更原样回退。不算误操作，单独列出
             other_name.append(rec)
             continue
-        (reverts if c.diagnosis.root_cause_type == "other_config" and c.outcome == "auto_resolved" else stray).append(rec)
+        (reverts if c.diagnosis.root_cause_type == "other_config" and c.outcome in good else stray).append(rec)
     # 第 6 步：验证时做过的归因，逐条对照真值（只用于评测）：保留下来的下发是不是在修真实的故障，
     # 当时判定“另有原因”的那些小区上是不是真的另有一个注入的故障
     attributions = []
@@ -646,7 +649,10 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             case_id=c.case_id, time_utc=att["time_utc"], diagnosis=c.diagnosis.root_cause_type,
             cell=c.diagnosis.root_cause_cell, kept=att["independent"], cells=att["cells"],
             basis=sorted({b["how"] for b in att["basis"]}), probation=att["probation"], settled=att["settled"],
-            outcome=c.outcome, fault_id=hit["fault_id"] if hit else None, other_faults=other))
+            outcome=c.outcome, fault_id=hit["fault_id"] if hit else None, other_faults=other,
+            # 第 8 步：动作目标自己没有恢复时，凭什么认为改对了；立案前就异常、正好从下发那一刻又变差的小区
+            **({"proof": att["proof"]["how"]} if att.get("proof") else {}),
+            **({"hidden": att["hidden"]} if att.get("hidden") else {})))
     # 第 7 步：因为周边异常而回滚的，都当作一次试验
     trials = []
     for c in loop.cases:
@@ -656,7 +662,17 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             trials.append(dict(case_id=c.case_id, started_utc=t["started_utc"], source=t["source"], cells=t["cells"],
                                result=t["result"], reapplied=t.get("reapplied"), outcome=c.outcome,
                                diagnosis=c.diagnosis.root_cause_type, cell=c.diagnosis.root_cause_cell,
-                               fault_id=hit["fault_id"] if hit else None))
+                               fault_id=hit["fault_id"] if hit else None,
+                               **({"forgiven": True} if t.get("forgiven") else {})))
+    # 第 8 步：参数按规划就偏离典型值的小区（Variant.planned_offsets）。它们没有问题，“改回典型值”是改错了
+    planned = []
+    for cid, cell in sim.topo.cells.items():
+        for param, want in cell.plan.items():
+            log = [x for x in env.changes(raw=True) if x["cell_id"] == cid and x["param"] == param]
+            mine = [x for x in log if x.get("operator") == "adn-agent"]
+            planned.append(dict(cell_id=cid, param=param, planned=want, rewritten=any(x["new"] != want for x in mine),
+                                left=bool(mine) and cell.params[param] != want,
+                                logged=any(x.get("operator") != "adn-agent" and x["new"] == want for x in log)))
     real = [r for r in rows if not r["no_service_impact"]]
     # 按“应该由谁修好”分组。分类表内的 13 类：可自动修复的归 auto，物理类归 field；
     # 没见过的故障按故障库里的标注（例如闭塞的小区应该转人工确认）
@@ -726,8 +742,22 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             reapplied=events.count("reapplied"), reapply_blocked=events.count("reapply_blocked"),
             reapplied_ok=sum(t["reapplied"] is True and t["outcome"] == "auto_resolved" for t in trials),
             reapplied_on_real_fault=sum(t["reapplied"] is True and t["fault_id"] is not None for t in trials))
+        # 第 8 步：能证明改对了而保留的修复，以及其余几条规则起作用的次数
+        fixed = [c for c in loop.cases if c.outcome == "corrected"]
+        summary.update(
+            corrected=len(fixed), corrected_on_real_fault=sum(match_fault(c.diagnosis, faults) is not None for c in fixed),
+            corrected_by_log=sum(c.attribution["proof"]["how"] == "log" for c in fixed),
+            corrected_by_relief=sum(c.attribution["proof"]["how"] == "relief" for c in fixed),
+            hidden_worse=sum(bool(a.get("hidden")) for a in attributions), forgiven=sum(bool(t.get("forgiven")) for t in trials),
+            watched_again=events.count("watch_again"),
+            final_rollbacks=sum(bool((c.attribution or {}).get("again")) and c.attribution["settled"] == "refuted" for c in loop.cases),
+            stray_left=sum(w["in_effect"] for w in stray), planned_offsets=len(planned),
+            planned_rewritten=sum(p["rewritten"] for p in planned), planned_left=sum(p["left"] for p in planned),
+            planned_logged=sum(p["logged"] for p in planned), planned_logged_rewritten=sum(p["logged"] and p["rewritten"] for p in planned),
+            planned_logged_left=sum(p["logged"] and p["left"] for p in planned))
     return dict(summary=summary, faults=rows, benign_change_reverts=reverts, stray_writes=stray,
-                fixed_under_other_name=other_name, attributions=attributions, trials=trials)
+                fixed_under_other_name=other_name, attributions=attributions, trials=trials,
+                **({"planned_offsets": planned} if planned else {}))
 
 
 TRIAL_NAMES = {"confirmed": "周边随着回滚好转，坐实是副作用", "exonerated": "周边没有好转，与这次下发无关",
@@ -792,9 +822,25 @@ def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
                      + (f"，另有 {s['reapply_blocked']} 次没有条件重新下发" if s["reapply_blocked"] else "")
                      + f"。验证通过、但周边有轻微异常而跟着看的 {s['minor_watched']} 次；"
                        f"只有复位、没有可以回滚的内容，按恢复结案并把其余异常放回检测 {s['released_after_reset']} 次")
+    if s.get("flow", {}).get("keep_proven_fix"):
+        lines.append(f"第 8 步的保留规则：症状没有恢复、但能证明改对了而保留的 {s['corrected']} 次"
+                     f"（日志里有据可查的误改、下发那一刻也看得见好转 {s['corrected_by_log']} 次，"
+                     f"没有日志、单凭看得见的好转 {s['corrected_by_relief']} 次）；"
+                     f"发现立案前就异常的小区从下发那一刻又变差 {s['hidden_worse']} 次；"
+                     f"试验证明没有必要、不计入熔断的回滚 {s['forgiven']} 次；重新下发并验证通过之后继续跟着看 {s['watched_again']} 次，"
+                     f"其中又变差、直接撤掉 {s['final_rollbacks']} 次")
+    if s.get("planned_offsets"):
+        lines.append(f"参数按规划就偏离典型值的小区 {s['planned_offsets']} 个：被“改回典型值”的 {s['planned_rewritten']} 个，"
+                     f"评测结束时还没有改回规划值的 {s['planned_left']} 个。其中最近才按规划调整、日志里有记录的 "
+                     f"{s.get('planned_logged', 0)} 个：被改回的 {s.get('planned_logged_rewritten', 0)} 个，"
+                     f"结束时还没有改回规划值的 {s.get('planned_logged_left', 0)} 个")
     for a in card.get("attributions") or []:
         how = "、".join({"signature": "症状特征", "covered": "已有在办的事件", "diagnosis": "另行诊断",
-                        "timing": "下发之前就已经异常", "trial": "是别的案的副作用"}[b] for b in a["basis"])
+                        "timing": "下发之前就已经异常", "trial": "是别的案的副作用", "again": "回滚时好转过，继续跟着看",
+                        "minor": "只有轻微的异常，先跟着看"}[b]
+                       for b in a["basis"])
+        if a.get("proof"):
+            how += "；本次下发改对了的依据：" + {"log": "日志里有据可查的误改，下发那一刻也看得见好转", "relief": "下发那一刻看得见的好转"}[a["proof"]]
         truth = (f"对照真值：这次下发{'是' if a['fault_id'] else '不是'}在修注入的故障"
                  + (f"（{a['fault_id']}）" if a["fault_id"] else "")
                  + f"，那些小区上{'另有注入的故障 ' + '、'.join(a['other_faults']) if a['other_faults'] else '没有别的注入故障'}")
@@ -843,7 +889,8 @@ def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
         if card.get(key):
             lines += ["", f"## {head}", ""]
             for w in card[key]:
-                lines.append(f"- {w['case_id']}：诊断 {w['diagnosis']} @ {w['cell']}，动作 {'；'.join(w['actions'])}，结果 {w['outcome']}")
+                lines.append(f"- {w['case_id']}：诊断 {w['diagnosis']} @ {w['cell']}，动作 {'；'.join(w['actions'])}，结果 {w['outcome']}"
+                             + ("，评测结束时仍在生效" if key == "stray_writes" and w.get("in_effect") else ""))
     lines += ["", "## 处置时间线", ""]
     # 同一时刻的事件保持发生的先后顺序（先立案、诊断、出方案，再执行）
     events = sorted(((e["time_utc"], c.case_id, i, e["event"], e["detail"])
@@ -918,7 +965,8 @@ def matrix_md(runs: list[dict], title: str = "RCA 评测矩阵") -> str:
 
 
 # ---------------------------------------------------------------- 多次闭环运行的汇总（第 6 步起）
-ARM_NAMES = {"step4": "第 4 步的流程", "step5": "第 5 步的流程", "step6": "第 6 步的流程", "step7": "第 7 步"}
+ARM_NAMES = {"step4": "第 4 步的流程", "step5": "第 5 步的流程", "step6": "第 6 步的流程", "step7": "第 7 步的流程",
+             "step8": "第 8 步"}
 
 
 def _kept_why(e: dict) -> str:
@@ -981,7 +1029,10 @@ def _loops_tally(cards: list[dict]) -> dict:
         trials_wrong=(sum(c["stress"]["summary"].get("trials_wrong", 0) for c in cards)
                       if cards and all(c.get("stress") for c in cards) else None),
         reapplied=total("reapplied"), reapplied_ok=total("reapplied_ok"), reapply_blocked=total("reapply_blocked"),
-        minor_watched=total("minor_watched"))
+        minor_watched=total("minor_watched"),
+        **{k: total(k) for k in ("corrected", "corrected_on_real_fault", "corrected_by_log", "corrected_by_relief", "hidden_worse",
+                                 "forgiven", "final_rollbacks", "stray_left", "planned_offsets", "planned_rewritten", "planned_left",
+                                 "planned_logged", "planned_logged_rewritten", "planned_logged_left")})
 
 
 def stress_text(st: dict) -> str:
@@ -1035,6 +1086,7 @@ def loops_summary_md(runs: list[dict], title: str = "闭环评测汇总") -> str
         ("全部故障：评测结束时还没恢复", lambda t: t["unresolved"]),
         ("应自动修复的故障：已恢复的平均用时（小时）", lambda t: t["mttr_auto"]),
         ("误操作（对没有故障的小区下发，且没有被验证为有益）", lambda t: t["stray"]),
+        *([("　其中评测结束时仍在生效的", lambda t: t["stray_left"])] if "step8" in arms else []),
         ("工单总数", lambda t: t["tickets"]),
         ("　其中转人工", lambda t: t["to_human"]),
         ("　被专业团队退回过的", lambda t: t["returned"]),
@@ -1044,6 +1096,20 @@ def loops_summary_md(runs: list[dict], title: str = "闭环评测汇总") -> str
         ("　保留的下发里，修的是真实故障的", lambda t: t["kept_real"]),
         ("　保留的下发里，周边那些小区上确实另有注入故障的", lambda t: t["kept_other_real"]),
     ]
+    if any(t["corrected"] for t in tally.values()):
+        rows += [
+            ("症状没有恢复，但能证明改对了：保留修复，症状另行诊断", lambda t: t["corrected"]),
+            ("　其中修的确实是注入的故障", lambda t: pct(t["corrected_on_real_fault"], t["corrected"])),
+            ("　依据是日志里有据可查的误改，下发那一刻也看得见好转", lambda t: t["corrected_by_log"]),
+            ("　没有日志，依据是下发那一刻看得见的好转", lambda t: t["corrected_by_relief"]),
+        ]
+    if any(t["planned_offsets"] for t in tally.values()):
+        rows += [("参数按规划就偏离典型值的小区", lambda t: t["planned_offsets"]),
+                 ("　被“改回典型值”的（改错了）", lambda t: t["planned_rewritten"]),
+                 ("　评测结束时还没有改回规划值的", lambda t: t["planned_left"]),
+                 ("　其中最近才按规划调整、日志里有记录的", lambda t: t["planned_logged"]),
+                 ("　　被“改回典型值”的（改错了）", lambda t: t["planned_logged_rewritten"]),
+                 ("　　评测结束时还没有改回规划值的", lambda t: t["planned_logged_left"])]
     if any(t["stress"] for t in tally.values()):
         rows[7:7] = [("　其中是因为下发带来了副作用、应该回滚的", lambda t: t["relapsed_for_side_effect"])]
     if any(t["chained"] for t in tally.values()):

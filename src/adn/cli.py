@@ -15,10 +15,12 @@ def add_variant_args(p):
                    help="多大比例的无告警故障小区上挂一条与故障无关的长期驻波告警（0~1）")
     p.add_argument("--coincident-changes", type=float, default=0.0,
                    help="多大比例的物理、话务故障在发生前一小时内同小区正好有一次无关的日常变更（0~1）")
+    p.add_argument("--planned-offsets", type=float, default=0.0,
+                   help="多大比例的物理、话务故障旁边，有一个小区的下倾角或功率按规划就偏离典型值（0~1）")
 
 
 def variant_from_args(a) -> Variant | None:
-    v = Variant(a.unseen, a.overlap, a.stale_alarms, a.coincident_changes)
+    v = Variant(a.unseen, a.overlap, a.stale_alarms, a.coincident_changes, a.planned_offsets)
     return v if v.any() else None
 
 

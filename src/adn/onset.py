@@ -12,11 +12,15 @@
 检测用的是 6 小时、24 小时的窗口均值，起点估计（anomaly.estimate_onset）是小时粒度，都分不清“正好在下发时”
 和“下发之后一两个小时”，所以这里单独做。
 
+第 8 步把同一套检验用在相反的方向上（relief_at）：下发那一刻，之前的异常有没有随之消退。这是“这次下发确实有好处”的
+直接证据，用来区分“改对了、只是症状另有原因”和“改了没有用”。
+
 全部是确定性的统计计算，不调用模型，也不读取故障真值。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Iterable
 
 import numpy as np
 import pandas as pd
@@ -32,6 +36,7 @@ MIN_GAIN = 10.0          # “在这个时刻有台阶”至少要比“没有�
 MIN_Z = 4.0              # 台阶至少是它自己标准误的几倍
 MIN_SHARE = 0.3          # 台阶至少占现在这个异常的多大比例，才算和这个时刻有关
 SAME_SHARE = 0.7         # 之前的水平至少有现在的这么多，才算“之前就已经是这样”
+RELIEF_SHARE = 0.5       # 下发那一刻至少消掉之前异常的这么多，才算“确实有好处”
 
 _RATIO = {"rrc_sr": ("rrc_succ", "rrc_att"), "drop_rate": ("sess_drop", "sess_rel"), "ho_sr": ("ho_succ", "ho_att"),
           "ho_att_per_sess": ("ho_att", "sess_succ")}
@@ -73,7 +78,7 @@ class ShiftTest:
     cell_id: str
     at: pd.Timestamp
     gain: float                                   # 在这个时刻放一个台阶，比不放多解释了多少；负数表示不需要这个台阶
-    levels: dict[str, Level] = field(default_factory=dict)
+    levels: dict = field(default_factory=dict)    # {指标: Level}；几个小区合在一起检验时是 {(小区, 指标): Level}
     cuts: list[int] = field(default_factory=list)  # 最合适的分段里各个台阶的位置，相对这个时刻，单位是统计周期
     main_cut: int | None = None                   # 其中变差最多的那个台阶的位置
 
@@ -184,24 +189,40 @@ def shift_at(pm: pd.DataFrame, cell_id: str, kpis: dict[str, dict], at: pd.Times
     几个指标共用台阶的位置，各自有各自的水平。expected 是已经知道这个时刻本来就会有的好转（见 regained），先扣掉。
     数据太少、判断不了时返回 None。
     """
-    start = max(at - pd.Timedelta(hours=lookback_hours), pm["time_utc"].min())
-    ref_end = pm["time_utc"].min() + pd.Timedelta(days=baseline_days)
+    series = [(kpi, cell_id, kpi, 1 if v["current"] > v["baseline"] else -1) for kpi, v in kpis.items()]
+    return _shift(pm, cell_id, series, at, now, expected, lookback_hours, baseline_days)
+
+
+def _windows(pm: pd.DataFrame, cell_id: str, start: pd.Timestamp, now: pd.Timestamp, baseline_days: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """一个小区的（参考期, 检验窗口）数据。"""
     d = pm[pm["cell_id"] == cell_id].set_index("time_utc").sort_index()
-    ref, win = d[d.index < ref_end], d[(d.index >= start) & (d.index < now)]
+    return d[d.index < pm["time_utc"].min() + pd.Timedelta(days=baseline_days)], d[(d.index >= start) & (d.index < now)]
+
+
+def _shift(pm: pd.DataFrame, label: str, series: list[tuple], at: pd.Timestamp, now: pd.Timestamp, expected: dict | None,
+           lookback_hours: float, baseline_days: int) -> ShiftTest | None:
+    """series：要一起检验的曲线 [(名称, 小区, 指标, 往哪个方向算变差)]，共用台阶的位置，各自有各自的水平。"""
+    start = max(at - pd.Timedelta(hours=lookback_hours), pm["time_utc"].min())
     n, t = int((now - start) / QUARTER), int((at - start) / QUARTER)
-    if ref.empty or t < 2 or n - t < 2 + LAG:
+    if t < 2 or n - t < 2 + LAG:
         return None
-    pos = ((win.index - start) / QUARTER).astype(int)
+    data: dict[str, tuple] = {}
     names, ys, ws = [], [], []
-    for kpi, v in kpis.items():
-        dev, var = _deviation(ref, win, kpi, 1 if v["current"] > v["baseline"] else -1)
+    for name, cell, kpi, sign in series:
+        if cell not in data:
+            data[cell] = _windows(pm, cell, start, now, baseline_days)
+        ref, win = data[cell]
+        if ref.empty:
+            continue
+        pos = ((win.index - start) / QUARTER).astype(int)
+        dev, var = _deviation(ref, win, kpi, sign)
         ok = ~(np.isnan(dev) | np.isnan(var)) & (var > 0)
         y, w = np.zeros(n), np.zeros(n)
         y[pos[ok]], w[pos[ok]] = dev[ok], 1 / var[ok]
-        y[t:] += (expected or {}).get(kpi, 0.0)
+        y[t:] += (expected or {}).get(name, 0.0)
         if (w[:t] > 0).sum() < 2 or (w[t:] > 0).sum() < 2:
             continue
-        names.append(kpi)
+        names.append(name)
         ys.append(y)
         ws.append(w)
     if not names:
@@ -224,7 +245,7 @@ def shift_at(pm: pd.DataFrame, cell_id: str, kpis: dict[str, dict], at: pd.Times
     zone = [t + i for i in range(LAG + 1)]
     without, cuts = _partition(cost, penalty, forbid=set(zone))
     with_, cuts_at, cut = min(((*_partition(cost, penalty, forbid=set(zone) - {z}, must=z), z) for z in zone), key=lambda x: x[0])
-    out = ShiftTest(cell_id, at, gain=without - with_)
+    out = ShiftTest(label, at, gain=without - with_)
     edges = [0, *cuts_at, n]
     i = edges.index(cut)
     tail = min(edges[-2], n - 8)              # 现在的水平：最后一段，至少两个小时
@@ -299,6 +320,52 @@ def rollback_class(test: ShiftTest | None) -> str:
     return "unclear"
 
 
+def excess(pm: pd.DataFrame, cell_id: str, kpi: str, sign: int, at: pd.Timestamp, hours: float = 6.0, baseline_days: int = 2) -> float:
+    """这个指标在 at 之前的几个小时里比基线差多少，单位是标准误。只看 at 之前的数据，用来挑哪些小区值得检验有没有好转：
+    先挑好再检验，挑选本身不会偏向有好转的小区。"""
+    ref, win = _windows(pm, cell_id, at - pd.Timedelta(hours=hours), at, baseline_days)
+    if ref.empty or len(win) < 4:
+        return 0.0
+    dev, var = _deviation(ref, win, kpi, sign)
+    ok = ~(np.isnan(dev) | np.isnan(var)) & (var > 0)
+    w = 1 / var[ok]
+    return float((w * dev[ok]).sum() / np.sqrt(w.sum())) if ok.sum() >= 4 else 0.0
+
+
+def relief_at(pm: pd.DataFrame, series: list[tuple[str, str, int]], at: pd.Timestamp, now: pd.Timestamp,
+              lookback_hours: float = LOOKBACK_HOURS, baseline_days: int = 2) -> ShiftTest | None:
+    """series 是几条曲线 [(小区, 指标, 往哪个方向算变差)]，合在一起看 at 之前的异常有没有在这一刻随之消退。
+    一次下发的好处常常分散在几个小区、几个指标上，单独看哪一条都不够明显，合起来才看得清。"""
+    if not series:
+        return None
+    return _shift(pm, series[0][0], [((c, k), c, k, sign) for c, k, sign in series], at, now, None, lookback_hours, baseline_days)
+
+
+def relieved(test: ShiftTest | None, own: Iterable[str] = (), share: float = RELIEF_SHARE) -> bool:
+    """at 是下发的时刻：之前的异常有没有随着这次下发明显消退。own 是这次下发改了参数的那些小区。
+
+    要求台阶放在这一刻不比放在别的时刻差，消掉了一半以上（share），而且远远超出误差。这里不要求 MIN_GAIN：要看哪几条
+    曲线、往哪个方向变，是由下发的内容事先定好的，随机时刻很难凑巧全部对上。
+
+    另外三条防的是“补偿”：给一个本来没有问题的小区加大功率，它自己的指标也会变好，但那不是修复。
+    - 之前的异常要足够清楚：清楚到假如它正好全部消掉（比例为 1），就能超出误差。之前几乎没有异常时，只有“变得比基线
+      还好”才凑得出一个很大的比例，那正是补偿的样子。
+    - 被改的小区自己，下发之后不能有哪条曲线明显好过基线：修复是回到基线，不是越过基线。
+    - 被改的小区自己，下发那一刻不能有哪条曲线明显变差。
+
+    在开发用的种子上（share 取缺省值）：同样的曲线挪到没有下发的 559 个随机时刻，没有一次误判；47 次把按规划偏离的
+    参数“改回典型值”的错误下发，没有一次被认成好转；284 次真的修好了参数错误的下发里，认得出好转的有 238 次。
+    """
+    if test is None:
+        return False
+    eased, se = test.eased()
+    if not (test.gain >= 0 and eased >= share and eased >= MIN_Z * se and se <= 1 / MIN_Z):
+        return False
+    own = set(own)
+    mine = [x for (cell, _), x in test.levels.items() if cell in own]
+    return not any(x.after <= -MIN_Z * x.jump_se or x.jump >= MIN_Z * x.jump_se for x in mine)
+
+
 def resolvable(test: ShiftTest | None) -> bool:
     """现在的异常够不够清楚：回滚一次、再看差不多长的时间，能不能分得清回滚有没有作用。
     太轻微的异常，回滚前后的差别会淹没在正常的起伏里，试了也是白试。"""
@@ -346,6 +413,15 @@ def onset_text(test: ShiftTest | None, when: str) -> str:
     if when == "after":
         return f"{_title(k)}在下发之后大约 {_span(test.main_cut)}才开始变差，现在比基线差 {_amount(k, x.end)}"
     return "从数据上分辨不出是下发那一刻还是别的时候开始的"
+
+
+def relief_text(test: ShiftTest) -> str:
+    """一句话说明下发之后好转了什么（relieved 成立时用），举最明显的一条曲线。"""
+    c, k = max((n for n, x in test.levels.items() if x.before > 0), key=lambda n: -test.levels[n].jump / test.levels[n].jump_se)
+    x = test.levels[c, k]
+    name = _title(k)
+    return (f"{c} 的{' ' if name[:1].isascii() else ''}{name}在下发之前比基线差 {_amount(k, x.before)}，"
+            f"下发后 {(LAG + 1) * STEP_MIN} 分钟以内好转 {_amount(k, min(-x.jump, x.before))}")
 
 
 def rollback_text(test: ShiftTest | None, effect: str) -> str:

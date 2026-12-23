@@ -18,7 +18,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .faults import ALL_FAULT_TYPES, FAULT_TYPES, UNSEEN_FAULT_TYPES, inject_fault
+from .faults import ALL_FAULT_TYPES, FAULT_TYPES, HUMAN_OPS, UNSEEN_FAULT_TYPES, inject_fault
+from .params import RAT_DEFAULTS
 from .simulator import STEP_MIN, NetworkSimulator
 from .topology import build_topology
 from .vendors import ADAPTERS
@@ -74,9 +75,13 @@ class Variant:
     overlap: int = 0                  # 给多少个基础故障在同站或邻站再叠一个不同类型的故障
     stale_alarms: float = 0.0         # 多大比例的“无告警故障”小区上，挂着一条与故障无关的长期驻波告警
     coincident_changes: float = 0.0   # 多大比例的物理、话务故障，在发生前一小时内同小区正好有一次无关的日常变更
+    # 第 8 步：多大比例的物理、话务故障旁边，有一个小区的下倾角或功率按规划就明显偏离典型值。它本身没有问题，
+    # 从参数上看却和误改一样，把它“改回典型值”就是改错了。其中一半从第一天起就是这样，没有变更记录；另一半是故障
+    # 之前的一两天里才按规划调过去的，变更日志里有记录，从日志上看也和误改一样
+    planned_offsets: float = 0.0
 
     def any(self) -> bool:
-        return bool(self.unseen or self.overlap or self.stale_alarms or self.coincident_changes)
+        return bool(self.unseen or self.overlap or self.stale_alarms or self.coincident_changes or self.planned_offsets)
 
 
 # 第二个故障选什么类型：和第一个不同性质，这样“只处理其中一个”不能让网络完全恢复
@@ -90,15 +95,17 @@ _NO_CHANGE_TYPES = ("congestion", "sleeping_cell", "ul_interference", "transport
 
 
 def _schedule_variant(sim, topo, labels, base: list[tuple[str, str, int]], blocked: set[str], v: Variant,
-                      seed: int, total: int, warm: int, persistent: bool, tags: dict):
+                      seed: int, total: int, warm: int, persistent: bool, tags: dict, cm_start: dict):
     """按 Variant 追加难题。base 是基础故障 (类型, 小区, 开始步)；tags 用来给基础故障的真值打标签。
 
     返回实际排上的数量。网络太小、基础故障太多时，没见过的故障可能找不到两跳以外的位置，排上的会比要求的少。
     """
     rng = np.random.default_rng(seed + 2000)
     placed = dict(unseen=0, overlap=0, stale_alarms=0, coincident_changes=0)
+    faulty = {cid for _, cid, _ in base}       # 会出故障的小区
 
     def add_fault(ft, cid, step, tag):
+        faulty.add(cid)
         spec = ALL_FAULT_TYPES[ft]
         dur = None if persistent or spec.category == "config" else int(rng.integers(STEPS_PER_DAY, 2 * STEPS_PER_DAY))
 
@@ -163,6 +170,37 @@ def _schedule_variant(sim, topo, labels, base: list[tuple[str, str, int]], block
                 placed["coincident_changes"] += 1
                 sim.schedule(max(0, step0 - lead), lambda s, cid=cid0, value=value:
                              s.apply_cm_change(cid, "ttt_ms", value, "ops_opt", "常规优化"))
+
+    # ---- 误导项 3：旁边有一个小区的参数按规划就偏离典型值，覆盖按它设计，KPI 正常。
+    #      一半从第一天起就是这样；另一半是故障之前 8 小时到两天里才调过去的，日志里有一条和误改一样的记录
+    if v.planned_offsets:
+        own = np.random.default_rng(seed + 4000)
+        taken: set[str] = set()
+        for ft0, cid0, step0 in base:
+            if ft0 not in _NO_CHANGE_TYPES or own.random() >= v.planned_offsets:
+                continue
+            cands = [n for n in topo.geo_neighbors[cid0] if n not in faulty and n not in taken]
+            if not cands:
+                continue
+            c = topo.cells[cands[int(own.integers(len(cands)))]]
+            taken.add(c.cell_id)
+            if c.rat != "GSM" and own.random() < 0.5:
+                param, delta = "e_tilt_deg", -float(own.integers(3, 5))
+            else:
+                param, delta = "tx_power_dbm", -float(own.integers(4, 7))
+            value = RAT_DEFAULTS[c.rat][param] + delta
+            lead, recent, op = int(own.integers(STEPS_PER_DAY // 3, 2 * STEPS_PER_DAY)), own.random() < 0.5, str(own.choice(HUMAN_OPS))
+            if recent and step0 - lead >= 4:
+                def run(s, c=c, param=param, value=value, op=op):
+                    c.plan[param] = value
+                    s.apply_cm_change(c.cell_id, param, value, op, "覆盖优化")
+                sim.schedule(step0 - lead, run)
+                placed["planned_logged"] = placed.get("planned_logged", 0) + 1
+            else:
+                c.plan[param] = c.params[param] = value
+                cm_start[c.cell_id]["params"][param] = value
+            tags.setdefault((ft0, cid0), []).append("planned_offset")
+            placed["planned_offsets"] = placed.get("planned_offsets", 0) + 1
     return placed
 
 
@@ -245,7 +283,7 @@ def build_scenario(n_sites: int = 200, days: int = 7, n_faults: int = 15, seed: 
 
     placed = dict(base=len(base))
     if variant is not None and variant.any():
-        placed.update(_schedule_variant(sim, topo, labels, base, blocked, variant, seed, total, warm, persistent, tags))
+        placed.update(_schedule_variant(sim, topo, labels, base, blocked, variant, seed, total, warm, persistent, tags, cm_start))
     return Scenario(sim, labels, total, cm_start, placed)
 
 

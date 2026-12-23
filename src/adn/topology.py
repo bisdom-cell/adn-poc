@@ -32,6 +32,8 @@ class Cell:
     density: float
     params: dict = field(default_factory=dict)
     neighbors: list[str] = field(default_factory=list)  # CM 中配置的邻区关系
+    # 按规划就和同制式缺省值不同的参数（例如高站的下倾角）。覆盖以它为准；缺省是空的。Agent 看不到这一项
+    plan: dict = field(default_factory=dict)
 
 
 @dataclass

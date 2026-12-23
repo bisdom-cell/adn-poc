@@ -26,8 +26,21 @@
                          重新下发（每个案最多试一次，重新过安全门、重新验证）。分不清是回滚还是别的处置起了作用时，
                          也重新下发再看一次，再变差就撤掉。
 
-缺省全部打开。FlowPolicy.step6() 关掉第 7 步的三个开关，FlowPolicy.step5() 再关掉第 6 步的开关，FlowPolicy.step4()
-全部关掉，行为分别与第 6 步、第 5 步、第 4 步逐条一致，用来在同一份数据上做前后对比。
+第 8 步减少的是误回滚。原则：下发有没有好处、有没有坏处，各看各的证据；没有恢复不等于改错了。
+
+- keep_proven_fix        本案的症状没有恢复，但数据上看得见这次下发有好处（merit 模块：该好转的曲线在下发那一刻明显好转；
+                         日志里查得到是谁改错的，可以少看到一些，但只有日志不算），也没有小区从下发那一刻变差：
+                         保留修复，以“参数已纠正，症状另有原因”结案，仍然异常的小区放回检测，重新诊断。
+- check_preexisting      立案时周边就异常的小区不算本次新增，但如果正好从下发那一刻又变差了，照样算副作用。
+- watch_reapplied        回滚时好转过、分不清是谁的作用而重新下发的，验证通过之后继续跟着看，再变差就撤掉，不再试。
+- forgive_exonerated     试验证明与下发无关的回滚，不计入安全门的回滚熔断。
+- keep_by_cause          负载均衡和“部分改善”不再单靠异常分决定保留：周边的异常和别的动作一样先归因，说不清来历又不轻微的，
+                         回滚一次作为试验。负载均衡之后周边只有速率下降的，是把话务分过去的正常结果，仍按原来的分数上限。
+- finer_evidence         两条更细的证据：话务接近零、可用率却正常的小区是它自己睡死了，别的小区调参数造成不了；工单系统里
+                         同一时刻处理完的现场工单，也会让小区好转，不能都算成回滚的作用。
+
+缺省全部打开。FlowPolicy.step7() 关掉第 8 步的开关，FlowPolicy.step6() 再关掉第 7 步的三个，FlowPolicy.step5() 再关掉
+第 6 步的，FlowPolicy.step4() 全部关掉，行为分别与第 7、6、5、4 步逐条一致，用来在同一份数据上做前后对比。
 安全门本身的两条新规则在 safety.SafetyPolicy 里，对应的关法是 SafetyPolicy.step4()。
 
 这个模块里的函数都是确定性的，不调用模型，也不读取故障真值。
@@ -49,7 +62,9 @@ REVISABLE_CHECKS = frozenset({
     "新 PCI 不冲突", "步长", "目标小区存在", "同制式", "邻区合理", "处理团队有效"})
 
 
-_STEP7_OFF = dict(onset_check=False, probation_by_cell=False, trial_rollback=False)
+_STEP8_OFF = dict(keep_proven_fix=False, check_preexisting=False, watch_reapplied=False, forgive_exonerated=False,
+                  keep_by_cause=False, finer_evidence=False)
+_STEP7_OFF = dict(onset_check=False, probation_by_cell=False, trial_rollback=False, **_STEP8_OFF)
 
 
 @dataclass(frozen=True)
@@ -68,6 +83,13 @@ class FlowPolicy:
     onset_check: bool = True           # 逐个小区核对异常是不是正好从下发那一刻开始的
     probation_by_cell: bool = True     # 观察期看那些小区自己有没有恢复，不看另案工单的结局
     trial_rollback: bool = True        # 因为周边异常而回滚之后再看一轮：周边没有好转，就把原来的修复重新下发
+    # ---- 第 8 步（都建立在第 7 步之上，第 7 步的三个开关有一个关掉时不起作用）
+    keep_proven_fix: bool = True       # 症状没有恢复，但能证明改的是真实的错误：保留，症状另行诊断
+    check_preexisting: bool = True     # 立案前就异常的周边小区，也核对是不是从下发那一刻又变差
+    watch_reapplied: bool = True       # 重新下发并验证通过之后，回滚时好转过的小区继续跟着看
+    forgive_exonerated: bool = True    # 试验证明与下发无关的回滚，不计入回滚熔断
+    keep_by_cause: bool = True         # 负载均衡和“部分改善”：周边的异常同样先归因，再决定保留还是回滚
+    finer_evidence: bool = True        # 睡死的小区算“自己出了问题”；同一时刻处理完的现场工单也算“别的处置”
 
     @classmethod
     def step4(cls) -> "FlowPolicy":
@@ -80,8 +102,18 @@ class FlowPolicy:
 
     @classmethod
     def step6(cls) -> "FlowPolicy":
-        """第 6 步的流程：只关掉第 7 步的三个开关。"""
+        """第 6 步的流程：再关掉第 7 步的三个开关。"""
         return cls(**_STEP7_OFF)
+
+    @classmethod
+    def step7(cls) -> "FlowPolicy":
+        """第 7 步的流程：只关掉第 8 步的开关。"""
+        return cls(**_STEP8_OFF)
+
+    def on8(self, name: str) -> bool:
+        """第 8 步的某个开关是不是起作用：它自己打开，并且第 6、7 步的开关都开着。"""
+        return bool(getattr(self, name) and self.verify_attribution and self.onset_check and self.probation_by_cell
+                    and self.trial_rollback)
 
     def any(self) -> bool:
         return any((self.program_routing, self.multi_cause, self.reopen_history, self.verify_snapshot,
@@ -228,13 +260,19 @@ LOAD_SHIFTING_PARAMS = frozenset({"mlb_enabled", "e_tilt_deg", "tx_power_dbm", "
                                   "cio_db", "ttt_ms"})
 
 
-def own_fault_signature(kpis: dict[str, dict]) -> str | None:
+# 平均用户数降到基线的这个比例以下，算“几乎没有话务”。和规则诊断器判睡眠小区用的一致
+IDLE_USERS_RATIO = 0.15
+
+
+def own_fault_signature(kpis: dict[str, dict], idle: bool = False) -> str | None:
     """这个小区现在的异常里，有没有“只能是它自己出了问题”的症状。有就返回一句说明，没有返回 None。
 
-    kpis 是这个小区当前异常的指标：{指标: {current, baseline, ...}}。目前认两种症状，它们不在任何一种
+    kpis 是这个小区当前异常的指标：{指标: {current, baseline, ...}}。目前认三种症状，它们不在任何一种
     参数调整的影响范围里（安全门的参数白名单不含管理状态，所以闭环不可能把别的小区弄退服）：
     - 可用率下降：小区自己退服或者间歇性中断（硬件、传输、被闭塞）。
     - 上行底噪大幅抬升：外部干扰或时钟失步。
+    - 可用率正常、话务却几乎归零（第 8 步新增，idle=True 时才认）：小区睡死了。别的小区调参数会让话务此消彼长，
+      但不会让一个正常的小区一个用户都接不到。
     有这种症状的小区，接入、掉线、速率跟着变差是它的后果，整个小区都按“另有原因”处理。
     """
     a = kpis.get("availability")
@@ -243,17 +281,25 @@ def own_fault_signature(kpis: dict[str, dict]) -> str | None:
     u = kpis.get("ul_noise")
     if u is not None and u["current"] - u["baseline"] >= UL_NOISE_RISE_DB:
         return f"上行底噪抬升 {u['current'] - u['baseline']:.1f} dB"
+    if idle and is_idle(kpis):
+        n = kpis["users"]
+        return f"平均用户数从 {n['baseline']:.1f} 降到 {n['current']:.1f}、可用率却正常，是它自己睡死了"
     return None
 
 
-def beyond_signature(kpis: dict[str, dict]) -> dict[str, dict]:
+def is_idle(kpis: dict[str, dict]) -> bool:
+    n = kpis.get("users")
+    return n is not None and n["baseline"] > 0 and n["current"] <= IDLE_USERS_RATIO * n["baseline"]
+
+
+def beyond_signature(kpis: dict[str, dict], idle: bool = False) -> dict[str, dict]:
     """小区带着 own_fault_signature 的症状时，那个症状解释不了的异常指标（第 7 步）。
 
-    可用率下降影响整个小区，什么都解释得了。上行底噪抬升解释不了 CQI：它是终端测下行信号得到的，和上行干扰无关。
-    同一个小区上叠了两件事时（它自己受了上行干扰，同时又被本次动作带坏了下行），靠这个分得开。
+    可用率下降影响整个小区，什么都解释得了，小区睡死了也一样。上行底噪抬升解释不了 CQI：它是终端测下行信号得到的，
+    和上行干扰无关。同一个小区上叠了两件事时（它自己受了上行干扰，同时又被本次动作带坏了下行），靠这个分得开。
     """
     a = kpis.get("availability")
-    if a is not None and a["current"] < a["baseline"]:
+    if (a is not None and a["current"] < a["baseline"]) or (idle and is_idle(kpis)):
         return {}
     return {k: v for k, v in kpis.items() if k == "cqi"}
 

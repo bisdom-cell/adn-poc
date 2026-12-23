@@ -121,7 +121,8 @@ def build_replay(env: NetworkEnv, loop, card: dict, watch, meta: dict | None = N
             **({"sibling_of": c.sibling_of} if c.sibling_of else {}),
             **({"previous": [dict(x, name=cause_name(x["type"])) for x in c.previous]} if c.previous else {}),
             **({"spawned_from": c.spawned_from} if c.spawned_from else {}),
-            **({"attribution": {k: c.attribution[k] for k in ("independent", "cells", "probation", "settled", "text")}}
+            **({"attribution": {k: c.attribution[k] for k in ("independent", "cells", "probation", "settled", "text", "proof")
+                                if k in c.attribution}}
                if c.attribution else {}),
             **({"trial": {k: c.trial.get(k) for k in ("started_utc", "ended_utc", "source", "cells", "result", "reapplied", "text")}}
                if c.trial else {}),
@@ -182,6 +183,7 @@ def case_timeline(case: dict) -> list[dict]:
     done 已恢复并关闭 / merged 并案 / skipped 根因已处置 / nofault 判为无需处置。
     channel（由谁处置）：auto Agent 自动 / field 专业团队 / human 转人工。
     rolled_back：下发过、现在是回滚掉的状态。trial（第 7 步）：回滚试验的进展，running / confirmed / ...，没有试验时不出现。
+    corrected（第 8 步）：以“参数已纠正，症状另有原因”结案的，phase 也是 done，另外带上这个标记。
     """
     kinds = {e["action"]: e["kind"] for e in case.get("executed", [])}
     verdicts = {v["action"]: v for v in case.get("verdicts", [])}
@@ -221,7 +223,7 @@ def case_timeline(case: dict) -> list[dict]:
             phase, channel = "observing", "auto"
         elif ev == "escalated":
             phase, channel = "ticketed", "human"
-        elif ev == "verify_resolved":
+        elif ev in ("verify_resolved", "corrected"):
             phase, channel = "done", "auto"
         elif ev == "rolled_back":
             rolled = True
@@ -241,7 +243,8 @@ def case_timeline(case: dict) -> list[dict]:
             phase = "nofault" if text == "无需处置" else "done"
         else:
             continue
-        step = dict(t=e["time_utc"], phase=phase, channel=channel, rolled_back=rolled, **({"trial": trial} if trial else {}))
+        step = dict(t=e["time_utc"], phase=phase, channel=channel, rolled_back=rolled, **({"trial": trial} if trial else {}),
+                    **({"corrected": True} if ev == "corrected" else {}))
         if out and out[-1]["t"] == step["t"]:
             out[-1] = step
         else:
@@ -264,7 +267,8 @@ def derive(run: dict) -> dict:
     tags = [t for f in run["faults"] for t in f.get("tags", [])]
     run["meta"]["challenges"] = dict(
         unseen=sum(bool(f.get("unseen")) for f in run["faults"]), overlap=tags.count("overlap"),
-        stale_alarm=tags.count("stale_alarm"), coincident_change=tags.count("coincident_change"))
+        stale_alarm=tags.count("stale_alarm"), coincident_change=tags.count("coincident_change"),
+        planned_offset=tags.count("planned_offset"))
     return run
 
 
