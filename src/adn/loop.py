@@ -15,6 +15,15 @@
 第 6 步改的是验证环节（开关 FlowPolicy.verify_attribution，关掉后与第 5 步逐条一致）：动作目标自己的指标
 恢复了、周边却有别的小区异常时，先分清这些异常是不是本次动作带来的。能证明无关的另外立案，原来的动作保留；
 证明不了的照旧回滚。靠“另行诊断”保留下来的动作处在观察期：另立的案之后被证明判错了，就把原来的动作补回滚。
+
+第 7 步修的还是验证环节（开关 FlowPolicy.onset_check / probation_by_cell / trial_rollback，全部关掉后与第 6 步
+逐条一致）：
+- 判断无关之前，逐个小区核对异常开始的时间。正好从下发那一刻开始的，别的原因解释不了，直接回滚；下发之前就已经
+  是这样的，单凭时间就能排除这次动作。
+- 观察期跟到那些小区自己恢复为止。当初的解释站不住了而小区还在异常，才需要再动这次下发。
+- 因为周边异常而回滚是一次试验：再看一个观察窗口，周边随着回滚好转，坐实是副作用，留给人工；没有好转，说明不是
+  这次动作造成的，把原来的修复重新下发、重新验证。每个案最多一次。同一时刻有几个案都动过、都可能影响同一个小区时，
+  一个一个地试。
 """
 from __future__ import annotations
 
@@ -30,13 +39,16 @@ from .agent.evidence import collect_evidence
 from .agent.incidents import Incident, build_incidents
 from .agent.schema import ROOT_CAUSES, Action, Diagnosis, Plan, category_of
 from .env import NetworkEnv
-from .flow import HUMAN_TEAM, FlowPolicy, independent_cause, own_fault_signature, route
+from .flow import HUMAN_TEAM, FlowPolicy, beyond_signature, independent_cause, own_fault_signature, route
+from .onset import onset_class, onset_text, regained, resolvable, rollback_class, rollback_text, shift_at
 from .safety import FLAP_ALARM, HARD_ALARMS, WRITE_KINDS, SafetyGate, Verdict
 from .tools import call_tool
 
 ACTIVE = ("observing", "ticketed", "pending_approval", "deferred")
 # 业务质量类指标：验证处置有没有把周边小区带坏时只看这些
 SERVICE_KPIS = ("rrc_sr", "drop_rate", "ho_sr", "availability", "cqi", "dl_user_thp", "ul_noise")
+# 第 7 步的观察期里，一个小区怎么了结的
+_SETTLED = dict(recovered="已恢复", before="下发之前就已经异常", trial="是别的案的副作用", other="异常与本次动作的时间对不上")
 
 
 @dataclass
@@ -83,6 +95,11 @@ class Case:
     # ---- 第 6 步新增
     attribution: dict | None = None                      # 验证时对动作目标之外的异常做的归因：结论、依据、涉及的小区、另立的案
     spawned_from: str | None = None                      # 本案的小区是验证哪个案时发现的（它的动作目标之外的异常）
+    # ---- 第 7 步新增
+    trial: dict | None = None                            # 因为周边异常而回滚：当作一次试验，看周边是不是随之好转
+    own_ok: bool = False                                 # 最近一次验证时，动作目标自己的指标是不是恢复了
+    undone: set[str] = field(default_factory=set)        # 已经回滚掉的变更
+    suspects: dict[str, dict] = field(default_factory=dict)  # 找不到“与本次动作无关”依据的小区 -> 当时异常的指标
 
     def log(self, now: pd.Timestamp, event: str, detail: str = ""):
         self.events.append(dict(time_utc=now.isoformat(), event=event, detail=detail))
@@ -99,7 +116,8 @@ class Case:
             **({"scope": sorted(self.scope)} if self.scope is not None else {}),
             **({"previous_diagnoses": self.previous} if self.previous else {}),
             **({"attribution": self.attribution} if self.attribution else {}),
-            **({"spawned_from": self.spawned_from} if self.spawned_from else {}))
+            **({"spawned_from": self.spawned_from} if self.spawned_from else {}),
+            **({"trial": self.trial} if self.trial else {}))
 
 
 class ClosedLoop:
@@ -137,10 +155,12 @@ class ClosedLoop:
         now = self.env.now
         summary = dict(time_utc=now.isoformat(), verified=[], closed=[], opened=[], n_degraded_incidents=0)
         self._say(now, f"===== 周期开始，网络时间 {now:%m-%d %H:%M} UTC")
+        if self.flow.trial_rollback:
+            self._check_trials(summary)      # 放在最前面：别的案验证时要用到试验的结论
         self._verify(summary)
         self._check_tickets(summary)
         if self.flow.verify_attribution:
-            self._check_probation(summary)
+            (self._check_probation_by_cell if self.flow.probation_by_cell else self._check_probation)(summary)
         self._retry_deferred()
         if self.flow.late_alarm_rediagnosis:
             self._recheck_alarms(summary)
@@ -210,6 +230,8 @@ class ClosedLoop:
 
         for inc, ev, diag, trace in results:
             origin = next((self._released[c] for c in inc.cell_ids if c in self._released), None)
+            unrelated = origin is None or any(c.case_id == origin and c.attribution and c.attribution["independent"]
+                                              and not c.trial for c in self.cases)
             # 一个事件里的每个独立根因各立一个案：各出各的方案，各过各的安全门，各自验证
             findings = diag.findings() if self.flow.multi_cause else [diag]
             scopes = self._scopes(inc, findings) if len(findings) > 1 else [None]
@@ -232,7 +254,8 @@ class ClosedLoop:
                         att["linked"].append(case.case_id)
                 if k == 0:
                     case.log(now, "detected", f"{inc.rat}，{len(inc.cells)} 个小区劣化，窗口 {inc.window_hours:g} 小时，最严重 {inc.cell_ids[0]}"
-                             + (f"；这些异常是验证 {origin} 时在它的动作目标之外发现的，判定与那次动作无关，另行立案" if origin else ""))
+                             + (f"；这些异常是验证 {origin} 时在它的动作目标之外发现的，"
+                                f"{'判定与那次动作无关，' if unrelated else ''}另行立案" if origin else ""))
                 else:
                     case.log(now, "detected", f"事件 {inc.incident_id} 里的第 {k + 1} 个独立根因（主案 {opened[0].case_id}），"
                                               f"涉及 {len(cells)} 个小区：{'、'.join(sorted(cells)[:6])}")
@@ -413,9 +436,10 @@ class ClosedLoop:
             else:
                 self._escalate(case, "方案里没有可执行的动作")
 
-    def _execute(self, case: Case, a: Action):
+    def _execute(self, case: Case, a: Action, redo: str | None = None):
+        """redo：这次是把之前回滚掉的哪一条变更重新下发（第 7 步）。"""
         env, now = self.env, self.env.now
-        reason = f"{case.case_id} {case.diagnosis.root_cause_type}"
+        reason = (f"reapply {redo} " if redo else "") + f"{case.case_id} {case.diagnosis.root_cause_type}"
         if a.kind == "set_param":
             r = call_tool(env, "apply_cm_change", dict(cell_id=a.cell_id, param=a.param, value=a.value, reason=reason, dry_run=False))
         elif a.kind in ("add_neighbor", "remove_neighbor"):
@@ -442,6 +466,13 @@ class ClosedLoop:
     def _escalate(self, case: Case, why: str):
         """转人工：派单给优化团队，事件保持在办直到网络恢复。"""
         env, now = self.env, self.env.now
+        mine = self._open_human_ticket(case) if case.trial is not None else None
+        if mine is not None:           # 第 7 步：回滚那时开的人工单还在，不重复开
+            mine.setdefault("notes", []).append(f"{now:%m-%d %H:%M} {why}")
+            case.state, case.outcome = "ticketed", case.outcome or "escalated"
+            case.log(now, "escalated", f"{why}（补充到已开的人工单 {mine['ticket_id']}）")
+            self._say(now, f"{case.case_id} 转人工（补充到 {mine['ticket_id']}）：{why}")
+            return
         cell = case.diagnosis.root_cause_cell if env.has_cell(case.diagnosis.root_cause_cell) else case.incident.cell_ids[0]
         if self.flow.program_routing:
             # 同一时刻、同一个站已经开了人工单（方案里自带的，或者同一事件的另一个根因刚开的）：并到那张单上，不重复开
@@ -559,9 +590,29 @@ class ClosedLoop:
             v = res["verdict"]
             text = (f"处置前异常分 {res['score_before']}，现在 {res['score_after']}，新增异常分 {res['score_new']}；"
                     f"{res['recovered']} 项恢复，{res['still']} 项仍异常，{res['nodata']} 项无数据")
+            # 重新下发之后再看一次的：就算总体上算恢复，也要看当初分不清的那些小区是不是又变差了
+            unsettled = self.flow.verify_attribution and v != "inconclusive" and (v != "resolved" or bool(self._second_look(case)))
+            left = self._after_reset(case, hours) if unsettled and self.flow.trial_rollback else None
+            if left is not None:
+                case.log(now, "released", left["text"])
+                case.log(now, "verify_resolved", f"{text}；复位要解决的问题已经恢复")
+                summary["verified"].append(dict(dict(case_id=case.case_id, **res), verdict="resolved", assessed=v))
+                case.state, case.outcome, case.closed_at, case.own_ok = "resolved", "auto_resolved", now, True
+                self._mark_fixed(case, case.acted_at, skip=set(left["cells"]))
+                self._say(now, f"{case.case_id} 验证通过：{left['text']}")
+                continue
             # 第 6 步：动作目标自己恢复了、别的小区却有异常时，先分清这些异常是不是本次动作带来的
-            att = self._attribute(case, hours) if self.flow.verify_attribution and v not in ("resolved", "inconclusive") else None
+            att = self._attribute(case, hours) if unsettled else None
+            if att is not None and att.get("waiting"):
+                case.log(now, "verify_waiting", att["text"])
+                self._say(now, f"{case.case_id} {att['text']}")
+                continue
+            case.own_ok = v == "resolved" or att is not None
+            load_related = category_of(case.diagnosis.root_cause_type) == "traffic"
             kept = att is not None and att["independent"]
+            # 第 7 步：有小区正好从下发那一刻变差，这是副作用的直接证据，不再按“部分改善”保留或者继续观察。
+            # 负载均衡例外：把话务分给周边小区是它的本意，周边因此变差多少算过分，仍按原来的分数规则
+            caused = att is not None and not kept and bool(att.get("at_action")) and not load_related
             if kept:
                 case.log(now, "attributed", att["text"])
                 case.log(now, "verify_resolved", f"{text}；动作目标的指标已恢复，目标之外的异常另案处理")
@@ -574,20 +625,26 @@ class ClosedLoop:
                 case.attribution = att
                 res = dict(res, attribution=dict(independent=att["independent"], cells=att["cells"]))
             summary["verified"].append(dict(case_id=case.case_id, **res))
-            load_related = category_of(case.diagnosis.root_cause_type) == "traffic"
             if kept:
                 case.state, case.outcome, case.closed_at = "resolved", "auto_resolved", now
                 self._mark_fixed(case, case.acted_at, skip=set(att["cells"]))
                 self._say(now, f"{case.case_id} 验证通过：动作目标已恢复，周边 {len(att['cells'])} 个小区的异常与本次动作无关，"
                                f"保留变更，另案处理")
-            elif v == "resolved":
+                self._withdraw_tickets(case)
+            elif v == "resolved" and not caused:
                 case.state, case.outcome, case.closed_at = "resolved", "auto_resolved", now
                 self._mark_fixed(case, case.acted_at)
                 self._say(now, f"{case.case_id} 验证通过，KPI 已恢复，闭环完成")
-            elif v in ("improved", "inconclusive") and case.observe_round + 1 < cfg.max_observe_rounds:
+                self._withdraw_tickets(case)
+                minor = (self._minor(case, hours) if self.flow.probation_by_cell and self.flow.trial_rollback
+                         and res["score_new"] > 0 else None)
+                if minor is not None:
+                    case.attribution = minor
+                    case.log(now, "minor_watch", minor["text"])
+            elif v in ("improved", "inconclusive") and not caused and case.observe_round + 1 < cfg.max_observe_rounds:
                 case.observe_round += 1
                 self._say(now, f"{case.case_id} {'有改善' if v == 'improved' else '数据不足'}，继续观察")
-            elif v in ("improved", "inconclusive"):
+            elif v in ("improved", "inconclusive") and not caused:
                 case.outcome = "partial"
                 self._mark_fixed(case, case.acted_at)
                 self._escalate(case, f"自动处置后没有完全恢复（{text}），保留变更，请人工跟进")
@@ -598,16 +655,33 @@ class ClosedLoop:
                 self._mark_fixed(case, case.acted_at)
                 self._escalate(case, f"已开启负载均衡但拥塞仍在（{text}），保留变更，需要扩容或分流")
             else:
-                self._rollback(case)
+                undone = self._rollback(case)
                 case.outcome = "rolled_back"
                 note = f"。{att['text']}" if att is not None else ""
-                self._escalate(case, f"自动处置{'无效' if v == 'no_effect' else '后 KPI 变差'}（{text}），已回滚{note}")
+                if self.flow.trial_rollback and att is not None:
+                    note += self._start_trial(case, undone, att["suspects"], att["at_action"], "verify")
+                what = {"no_effect": "无效", "improved": "后目标已恢复，但有周边小区随之变差",
+                        "resolved": "后目标已恢复，但有周边小区随之变差"}.get(v, "后 KPI 变差")
+                self._escalate(case, f"自动处置{what}（{text}），已回滚{note}")
 
     # ------------------------------------------------------------------ 第 6 步：验证归因
     def _writes(self, case: Case) -> list[Action]:
-        """本案实际下发成功的写操作。"""
+        """本案实际下发成功、还没有回滚掉的写操作。"""
         return [Action(e["kind"], e["cell_id"], e.get("param"), e.get("value"), e.get("target"))
-                for e in case.executed if e["ok"] and e["kind"] in WRITE_KINDS]
+                for e in case.executed if e["ok"] and e["kind"] in WRITE_KINDS and e["change_id"] not in case.undone]
+
+    def _undoable(self, case: Case, only_current: bool = False) -> list[dict]:
+        """本案的下发里可以回滚的（复位没有可以回滚的内容）。only_current：只算现在仍在生效的。"""
+        return [e for e in case.executed if e["ok"] and e["change_id"] and e["kind"] != "reset_cell"
+                and e["kind"] in WRITE_KINDS and e["change_id"] not in case.undone
+                and (not only_current or self._still_in_effect(e))]
+
+    def _onset(self, cell: str, kpis: dict[str, dict], at: pd.Timestamp) -> dict:
+        """第 7 步：这个小区现在的异常相对下发时刻 at 是什么时候开始的（onset.onset_class）。"""
+        use = {k: v for k, v in kpis.items() if k in SERVICE_KPIS} or kpis
+        test = shift_at(self.env.pm, cell, use, at, self.env.now)
+        when = onset_class(test)
+        return dict(when=when, text=onset_text(test, when), clear=resolvable(test))
 
     def _own_and_others(self, case: Case, window_hours: float, targets: set[str]) -> dict:
         """把验证范围里的异常分成两部分：动作目标小区自己的，和目标之外的小区上还在的、新出的。
@@ -645,8 +719,63 @@ class ClosedLoop:
                     note(key, r, True)
         hits = {c: {k: dict(current=float(r.current), baseline=float(r.baseline), z=round(float(r.z), 1))
                     for (cc, k), r in rows.items() if cc == c and r.hit} for c in others}
-        return dict(own_ok=recovered > 0 and own_still == 0 and own_nodata == 0 and own_new < 10,
-                    recovered=recovered, others=others, hits=hits)
+        own_back = recovered > 0 and own_still == 0 and own_nodata == 0     # 立案时目标小区上的异常都恢复了
+        return dict(own_ok=own_back and own_new < 10, own_back=own_back, recovered=recovered, others=others, hits=hits)
+
+    def _after_reset(self, case: Case, window_hours: float) -> dict | None:
+        """第 7 步：本次动作只有小区复位，没有可以回滚的内容。
+
+        复位要解决的异常都恢复了，剩下的异常是不是它造成的都不改变处置：按恢复结案，还异常的小区放回检测，另案处理。
+        不再走“回滚”（什么也撤不了）、转人工那条路。其余情况返回 None，按原来的规则处理。
+        """
+        writes = self._writes(case)
+        if not writes or self._undoable(case):
+            return None
+        split = self._own_and_others(case, window_hours, {a.cell_id for a in writes})
+        if not split["own_back"]:
+            return None
+        cells = sorted(split["others"])
+        for cell in cells:
+            if self._holder(case, cell) is None:
+                self._released.setdefault(cell, case.case_id)
+        where = (f"另外 {len(cells)} 个小区（{'、'.join(cells[:6])}{'等' if len(cells) > 6 else ''}）还有异常" if cells
+                 else "目标小区上另有新的异常")
+        return dict(cells=cells, text=f"本次动作只有小区复位，没有可以回滚的内容；它要解决的异常已经恢复。{where}，放回检测，另案处理")
+
+    @staticmethod
+    def _second_look(case: Case) -> set[str]:
+        """回滚试验分不清是谁的作用、已经重新下发的案：要再看一次的那些小区。"""
+        t = case.trial
+        return {c for c, e in t["effects"].items() if e["effect"] == "confounded"} if t and t.get("reapplied") else set()
+
+    def _minor(self, case: Case, window_hours: float) -> dict | None:
+        """第 7 步：验证通过了，但周边有小区新出现了轻微的异常，还到不了判为“变差”的程度。
+
+        可能是噪声、是别处的小毛病，也可能是本次动作的副作用刚刚开始：过几个小时才出现的，在验证窗口里只占一小段，看着很轻。
+        变更照样保留、照样结案，这些小区进观察期（_check_probation_by_cell）：恢复了、或者有了别的解释，就没有事；
+        一直不恢复又说不出原因，再拿回滚试一次。带着自己出问题的症状的小区不用跟，检测会照常给它立案。
+        """
+        if case.trial is not None or not self._undoable(case) or category_of(case.diagnosis.root_cause_type) == "traffic":
+            return None
+        split = self._own_and_others(case, window_hours, {a.cell_id for a in self._writes(case)})
+        cells = [c for c in sorted(split["others"]) if not own_fault_signature(split["hits"][c])]
+        if not cells:
+            return None
+        return dict(time_utc=self.env.now.isoformat(), independent=True, minor=True, cells=cells, failed=[], linked=[], incidents=[],
+                    basis=[dict(cells=[c], how="minor", detail=f"{c} 只有轻微的异常") for c in cells],
+                    probation=True, settled=None, onsets={}, suspects=[], at_action=[],
+                    text=f"周边 {len(cells)} 个小区新出现了轻微的异常（{'、'.join(cells[:6])}），不影响这次验证通过。先跟着看："
+                         "一直不恢复又找不到别的原因时，把本次动作回滚一次作为试验")
+
+    def _holder(self, case: Case, cell: str) -> Case | None:
+        """正在处理这个小区的另一个在办的案。"""
+        return next((o for o in self.cases if o is not case and o.state in ACTIVE and cell in o.watch), None)
+
+    def _judge(self, writes: list[Action]) -> Callable[[Diagnosis], tuple[bool, str]]:
+        """一个诊断结论能不能说明周边的异常与这些下发无关（flow.independent_cause），门槛和受保护的账号跟着安全门走。"""
+        pol = self.gate.policy
+        operators = tuple({"adn-agent", *pol.protected_operators})
+        return lambda d: independent_cause(d, writes, pol.min_confidence, operators)
 
     def _attribute(self, case: Case, window_hours: float) -> dict | None:
         """动作目标之外的小区上还在的、新出的异常，是不是这次动作带来的。
@@ -658,6 +787,12 @@ class ClosedLoop:
         3. 把其余的小区放开、就地聚合成事件、另行诊断一次，结论通过 flow.independent_cause。
         所有小区都有依据才算无关（independent=True）：保留变更，第 3 种情况下诊断过的事件直接立案。
         有一个小区没有依据就返回 independent=False，交回原来的规则（通常是回滚）。
+
+        第 7 步（flow.onset_check）在第 1 种和后两种之间加了时间核对：下发之前就已经是这样的，直接算有依据；
+        正好从下发那一刻开始的，直接算没有依据，不再找别的解释，也不再花一次诊断。带着第 1 种症状的小区，
+        那个症状解释不了的指标（flow.beyond_signature）同样要核对。
+        同一时刻可能有几个案都下发过，都够得着同一个小区。这时一个一个地试（flow.trial_rollback）：别的案为这个小区
+        做的回滚试验还没有结论，就先等着（返回 waiting）；试验坐实了是那个案的副作用，就算有依据。
         """
         env, now = self.env, self.env.now
         writes = self._writes(case)
@@ -668,9 +803,7 @@ class ClosedLoop:
         others = split["others"]
         if not split["own_ok"] or not others:
             return None
-        pol = self.gate.policy
-        judge = lambda d: independent_cause(d, writes, pol.min_confidence,   # noqa: E731
-                                            tuple({"adn-agent", *pol.protected_operators}))
+        judge = self._judge(writes)
         basis: list[dict] = []
         failed: list[str] = []
         linked: list[str] = []
@@ -678,11 +811,40 @@ class ClosedLoop:
         free: set[str] = set()          # 放回检测的小区
         reused: set[str] = set()        # 用到的、本周期前面的验证已经另行诊断过的事件
         pending = {c: item for item in self._prediagnosed for c in item[0].cell_ids}
+        again = self._second_look(case)  # 第 7 步：回滚之后好转、当时分不清是谁的作用的小区
+        onsets: dict[str, dict] = {}    # 第 7 步：各小区的异常是什么时候开始的
+        waiting: dict[str, str] = {}    # 第 7 步：别的案正在为这个小区做回滚试验
         for cell in sorted(others):
-            sig = own_fault_signature(split["hits"][cell])
-            holder = next((o for o in self.cases if o is not case and o.state in ACTIVE and cell in o.watch), None)
+            hits = split["hits"][cell]
+            sig = own_fault_signature(hits)
+            holder = self._holder(case, cell)
+            if self.flow.onset_check and sig and beyond_signature(hits):
+                # 它自己确实有问题，但有的指标不是那个问题能带坏的。这些指标正好从下发那一刻变差，就是叠了两件事
+                onset = self._onset(cell, beyond_signature(hits), case.acted_at)
+                if onset["when"] == "at":
+                    onsets[cell] = dict(onset, text=f"{onset['text']}；它自己{sig}，解释不了这一项")
+                    sig = None
+            tried = self._other_trial(case, cell) if not sig else None
+            if tried is not None:
+                if tried.trial["result"] is None:
+                    waiting[cell] = tried.case_id
+                else:
+                    basis.append(dict(cells=[cell], how="trial", case_id=tried.case_id,
+                                      detail=f"{cell} 的异常是 {tried.case_id} 的副作用，那次下发回滚之后它就好转了"))
+                continue
+            if self.flow.onset_check and not sig and cell not in onsets:
+                onsets[cell] = self._onset(cell, hits, case.acted_at)
+            when = onsets.get(cell, {}).get("when")
             if sig:
                 basis.append(dict(cells=[cell], how="signature", detail=f"{cell} {sig}，对别的小区调整参数造成不了"))
+                if holder is None:
+                    free.add(cell)
+            elif cell in again and when != "before":
+                failed.append(f"{cell} 回滚之后好转了，重新下发之后又变差（{onsets[cell]['text']}），就是本次动作造成的")
+            elif when == "at":
+                failed.append(f"{cell} 正好从下发那一刻变差（{onsets[cell]['text']}），别处的故障解释不了")
+            elif when == "before":
+                basis.append(dict(cells=[cell], how="timing", detail=f"{cell} 在下发之前就已经异常，下发之后没有再变差（{onsets[cell]['text']}）"))
                 if holder is None:
                     free.add(cell)
             elif holder is not None:
@@ -706,6 +868,10 @@ class ClosedLoop:
             else:
                 rest.add(cell)
                 free.add(cell)
+        if waiting and not failed:
+            who = "、".join(sorted(set(waiting.values())))
+            return dict(waiting=waiting, text=f"动作目标的指标已恢复。{'、'.join(waiting)} 仍有异常，{who} 也可能是原因，"
+                                              f"已经先把它回滚了，等那边有了结论再判断本次动作")
         queued: list[tuple] = []
         spent: list[tuple] = []
         if rest and not failed:
@@ -718,7 +884,8 @@ class ClosedLoop:
                 failed.append(f"周边的异常分成了 {len(incs)} 个事件，超过一次验证另行诊断的上限")
             else:
                 changes = {c.get("change_id"): c for c in env.changes()}
-                mine = [changes[e["change_id"]] for e in case.executed if e["ok"] and e.get("change_id") in changes]
+                mine = [changes[e["change_id"]] for e in case.executed
+                        if e["ok"] and e.get("change_id") in changes and e["change_id"] not in case.undone]
                 for inc in incs:
                     self._vseq += 1
                     inc.incident_id = f"INC-{pd.Timestamp(now):%m%d%H}-V{self._vseq:02d}"
@@ -726,7 +893,8 @@ class ClosedLoop:
                     ev["verification"] = dict(
                         case_id=case.case_id, acted_utc=case.acted_at.isoformat(), cells=sorted(targets),
                         actions=[a.describe() for a in writes],
-                        changes=[{k: c.get(k) for k in ("time_utc", "cell_id", "param", "old", "new", "operator")} for c in mine])
+                        changes=[{k: c.get(k) for k in ("time_utc", "cell_id", "param", "old", "new", "operator")} for c in mine],
+                        **({"onsets": {c: onsets[c]["text"] for c in sorted(rest & set(inc.cell_ids))}} if onsets else {}))
                     diag, trace = self.diagnoser.diagnose(env, inc, ev)
                     spent.append((inc, diag, trace))
                     for cell in sorted(rest & set(inc.cell_ids)):
@@ -740,6 +908,12 @@ class ClosedLoop:
                 f"{'、'.join(sorted(others)[:6])}{'等' if len(others) > 6 else ''}。")
         out = dict(time_utc=now.isoformat(), independent=not failed, cells=sorted(others), basis=basis, failed=failed,
                    linked=linked, incidents=[], probation=False, settled=None)
+        if self.flow.onset_check or self.flow.probation_by_cell or self.flow.trial_rollback:      # 第 7 步
+            explained = {c for b in basis for c in b["cells"]} | set(waiting)
+            suspects = sorted(set(others) - explained) if failed else []
+            out.update(onsets=onsets, suspects=suspects,
+                       at_action=[c for c in suspects if onsets.get(c, {}).get("when") == "at" or c in again])
+            case.suspects = {c: split["hits"][c] for c in suspects}
         if failed:
             # 没有成立：另行诊断花掉的用量记在本案上，诊断过程留在案卷里
             for n, (inc, diag, trace) in enumerate(spent, 1):
@@ -747,16 +921,32 @@ class ClosedLoop:
                 case.traces[f"attribution{n}"] = trace
             out["text"] = head + "不能证明与本次动作无关：" + "；".join(dict.fromkeys(failed)) + "。按原来的规则处理"
             return out
-        # 靠诊断结论保留的进观察期（靠症状特征的不进）：这些事件立案之后，案的结局决定观察期怎么结束
-        out["probation"] = any(b["how"] != "signature" for b in basis)
+        # 靠诊断结论保留的进观察期（靠症状特征的不进）：这些事件立案之后，案的结局决定观察期怎么结束。
+        # 第 7 步的观察期跟到每个小区自己恢复为止，只有时间或者别的案的试验已经排除了的小区不用跟
+        done = ("timing", "trial") if self.flow.probation_by_cell else ("signature", "timing", "trial")
+        out["probation"] = any(b["how"] not in done for b in basis)
         out["incidents"] = sorted(reused | {inc.incident_id for inc, *_ in queued})
         self._prediagnosed += queued
         for cell in free:
             self._released.setdefault(cell, case.case_id)
         out["text"] = (head + "判定与本次动作无关：" + "；".join(dict.fromkeys(b["detail"] for b in basis))
                        + "。保留变更，这些小区另案处理"
-                       + ("；另案的结论之后被推翻时，把本次动作补回滚" if out["probation"] else ""))
+                       + ("" if not out["probation"] else "；观察期跟到这些小区恢复为止" if self.flow.probation_by_cell
+                          else "；另案的结论之后被推翻时，把本次动作补回滚"))
         return out
+
+    def _other_trial(self, case: Case, cell: str) -> Case | None:
+        """别的案为这个小区做的回滚试验：已经坐实是它的副作用（本案下发之后才回滚的），或者还没有结论。"""
+        running = None
+        for o in self.cases:
+            t = o.trial
+            if o is case or not t or cell not in t["cells"]:
+                continue
+            if t["effects"].get(cell, {}).get("effect") == "recovered" and pd.Timestamp(t["started_utc"]) > case.acted_at:
+                return o
+            if t["result"] is None:
+                running = o
+        return running
 
     def _finding_for(self, inc: Incident, diag: Diagnosis, cell: str) -> Diagnosis:
         """一个事件的诊断里，负责这个小区的是哪一个根因（一个事件可以报多个独立根因）。"""
@@ -809,22 +999,295 @@ class ClosedLoop:
 
     def _still_anomalous(self, cells: list[str]) -> list[str]:
         """这些小区里，最近一个观察窗口内业务质量指标仍然异常的。"""
-        tab = anomaly.detect(self.env.pm, self.env.now, self.cfg.observe_hours, cells=sorted(cells))
-        return sorted({r.cell_id for r in tab.itertuples() if r.kpi in SERVICE_KPIS})
+        return sorted(self._anomalies_now(cells))
 
-    def _rollback(self, case: Case, only_current: bool = False):
-        """only_current=True（补回滚）：参数在这之后又被别人改过的，不动它。"""
+    def _anomalies_now(self, cells: list[str]) -> dict[str, dict]:
+        """这些小区最近一个观察窗口内的业务质量异常：{小区: {指标: {current, baseline, z}}}，没有异常的小区不出现。"""
+        out: dict[str, dict] = {}
+        for r in anomaly.detect(self.env.pm, self.env.now, self.cfg.observe_hours, cells=sorted(cells)).itertuples():
+            if r.kpi in SERVICE_KPIS:
+                out.setdefault(r.cell_id, {})[r.kpi] = dict(current=float(r.current), baseline=float(r.baseline), z=round(float(r.z), 1))
+        return out
+
+    def _check_probation_by_cell(self, summary: dict):
+        """第 7 步的观察期：判定“与本次动作无关”而保留下来的动作，跟到当初那些小区自己恢复为止。
+
+        逐个小区看，它还在异常的话，现在有没有一个站得住的解释：
+        - 不再异常，也没有案在处理它了：这个小区了结。
+        - 有在办的案在处理它，那个案的诊断能说明与本次动作无关，也没有被推翻：等着。
+        - 刚从别的案里放出来：等一个周期，检测会带着新的数据重新给它立案。
+        - 没有站得住的解释（那个案的工单被退回、处置无效、说不出原因，或者根本没有案在处理它）：再核对一次时间。
+          下发之前就已经是这样的，照样能排除这次动作；其余的，把这次下发回滚一次作为试验（_start_trial），由回滚有没有
+          作用来回答。异常太轻微、试了也看不清的，先不动。没有可以回滚的内容、或者已经试过一次的，只记下结论，
+          那个小区自己的案会处理它。
+
+        当初那个另案是什么结局不直接作数：它的工单被退回只说明故障类型判错了，它正常结束也不等于每个小区都好了。
+        """
+        now = self.env.now
+        for case in self.cases:
+            att = case.attribution
+            if not att or not att.get("independent") or not att.get("probation") or att.get("settled") or case.state in ACTIVE:
+                continue
+            if att["time_utc"] == now.isoformat():
+                continue                    # 本周期刚判定的：那些小区的另案要到本周期的最后才立
+            settled, basis = att.setdefault("cell_status", {}), {c: b for b in att["basis"] for c in b["cells"]}
+            settled.update({c: "before" if b["how"] == "timing" else "trial" for c, b in basis.items() if b["how"] in ("timing", "trial")})
+            waiting = [c for c in att["cells"] if c not in settled]
+            bad_now = self._anomalies_now(waiting) if waiting else {}
+            doubts: dict[str, str] = {}
+            for cell in waiting:
+                tried = self._other_trial(case, cell)
+                if tried is not None and tried.trial["result"] is None:
+                    continue                # 别的案正在为它做回滚试验，一个一个来
+                if cell not in bad_now:
+                    if self._holder(case, cell) is None:
+                        settled[cell] = "recovered"
+                    continue
+                if own_fault_signature(bad_now[cell]):
+                    continue                # 带着只能是它自己出了问题的症状，检测会照常给它立案
+                why = self._unexplained(case, att, cell)
+                if why is None:
+                    continue
+                onset = self._onset(cell, bad_now[cell], case.acted_at)
+                if onset["when"] == "before" or (basis[cell]["how"] == "signature" and onset["when"] != "at"):
+                    settled[cell] = "other"
+                    case.log(now, "attribution_checked", f"{cell} 仍然异常，{why}。但{onset['text']}，与本次动作无关")
+                    continue
+                if not onset["clear"]:
+                    continue                # 太轻微，回滚了也看不出有没有作用：先不动，继续跟着看
+                doubts[cell] = f"{why}；{onset['text']}"
+                case.suspects[cell] = bad_now[cell]
+                if onset["when"] == "at":
+                    att["at_action"] = sorted({*att["at_action"], cell})
+            if not doubts:
+                if all(c in settled for c in att["cells"]):
+                    att["settled"] = "confirmed"
+                    case.log(now, "attribution_confirmed", "当初那些小区都有了着落（" + "、".join(
+                        f"{c} {_SETTLED[settled[c]]}" for c in att["cells"]) + "），观察期结束，变更保留")
+                continue
+            why = "；".join(f"{c}：{w}" for c, w in doubts.items())
+            if case.trial is not None or not self._undoable(case, only_current=True):
+                att["settled"] = "untested"
+                case.log(now, "attribution_untested", f"当初的判断站不住了（{why}），但本次下发{'已经试过一次' if case.trial else '已经没有可以回滚的内容'}，"
+                                                      "不再处置，这些小区由它们自己的案处理")
+                continue
+            att["settled"] = "refuted"
+            case.log(now, "attribution_refuted", f"当初的判断站不住了（{why}）。把本次动作回滚一次，看这些小区是不是随之好转")
+            undone = self._rollback(case, only_current=True)
+            case.outcome, case.closed_at = "rolled_back", None
+            summary.setdefault("deferred_rollbacks", []).append(case.case_id)
+            note = (self._start_trial(case, undone, sorted(doubts), [c for c in doubts if c in att["at_action"]], "probation")
+                    if self.flow.trial_rollback else "")
+            was = "只有轻微的异常、没有回滚" if att.get("minor") else "判定与本次动作无关"
+            self._escalate(case, f"下发后周边出现的异常当时{was}，现在这个判断站不住了（{why}），已把本次动作回滚{note}")
+
+    def _unexplained(self, case: Case, att: dict, cell: str) -> str | None:
+        """这个还在异常的小区，现在有没有一个站得住的、与本次动作无关的解释。有（或者马上会有）返回 None，没有就返回一句说明。
+
+        处理它的案回滚如果是因为周边、它自己的目标当时是恢复了的（own_ok），不能说明它的诊断错了。
+        """
+        now = self.env.now
+        judge = self._judge(self._writes(case))
+        holders = [o for o in self.cases if o is not case and o.state in ACTIVE and cell in o.watch]
+        reasons = []
+        for o in holders:
+            d = o.diagnosis
+            who = f"{o.case_id}（{d.root_cause_type} @ {d.root_cause_cell or '-'}）"
+            if o.outcome == "rolled_back" and not o.own_ok:
+                reasons.append(f"处理它的 {who} 处置无效、已回滚")
+            elif o.reviewed:
+                reasons.append(f"处理它的 {who} 工单被退回，或者处理完之后没有恢复")
+            else:
+                ok, why = judge(d)
+                if ok:
+                    att.get("unheld_since", {}).pop(cell, None)
+                    return None
+                reasons.append(f"处理它的 {o.case_id} {why}")
+        free = att.setdefault("unheld_since", {})
+        if reasons:
+            free.pop(cell, None)
+            return reasons[0]
+        # 没有在办的案。刚从别的案里放出来的，本周期的检测会重新给它立案，先等一个周期
+        return None if free.setdefault(cell, now.isoformat()) == now.isoformat() else "没有在办的案在处理它"
+
+    # ------------------------------------------------------------------ 第 7 步：把回滚当作一次试验
+    def _start_trial(self, case: Case, undone: list[dict], cells: list[str], hold: list[str], source: str) -> str:
+        """因为周边异常而回滚之后，再看一个观察窗口：cells 是要看的小区。返回写进人工单的一句说明，没有开始试验时是空的。
+
+        hold 是正好从下发那一刻变差的小区：多半会随着回滚恢复，试验期间不另外立案，免得白派一张单。
+        其余的小区照常检测、立案，不耽误处理。每个案最多试一次。
+        """
+        if case.trial is not None or not undone or not cells:
+            return ""
+        now = self.env.now
+        case.trial = dict(started_utc=now.isoformat(), source=source, cells=list(cells), held=sorted(set(hold) - case.watch),
+                          change_ids=[e["change_id"] for e in undone], result=None, effects={}, text="")
+        case.watch |= set(hold)
+        case.log(now, "trial_started", f"这次回滚当作一次试验，再看 {self.cfg.observe_hours:g} 小时：{'、'.join(cells[:6])} 随着回滚好转，"
+                                       "说明是本次动作造成的；没有好转，说明不是，把原来的修复重新下发")
+        return (f"。系统会再看 {self.cfg.observe_hours:g} 小时：周边随着回滚好转，就坐实是这次下发的副作用，请换一种改法；"
+                "没有好转，系统会把原来的修复重新下发，并在这张单上注明")
+
+    def _check_trials(self, summary: dict):
+        """回滚满一个观察窗口之后下结论。判断用的是回滚那一刻前后 15 分钟粒度的变化，不是窗口均值，
+        所以那些小区之后被自己的工单修好，不会被误当成回滚的作用。
+
+        - 有小区随着回滚好转：坐实是副作用，不再重新下发。
+        - 都没有好转：不是本次动作造成的，重新下发。
+        - 有小区好转了，但同一时刻还有别的案也动过它（例如正好在修它自己的故障），分不清是谁的作用：也重新下发，
+          是谁的作用再看一次就知道，再变差，验证环节会把它回滚，并且不再试。
+        - 数据分辨不出来：留给人工。
+        """
         env, now = self.env, self.env.now
+        for case in self.cases:
+            t = case.trial
+            if not t or t["result"] is not None:
+                continue
+            started = pd.Timestamp(t["started_utc"])
+            if now - started < pd.Timedelta(hours=self.cfg.observe_hours):
+                continue
+            case.watch -= set(t["held"])       # 试验结束，这些小区放回检测
+            for cell in t["held"]:
+                self._released.setdefault(cell, case.case_id)
+            if case.state != "ticketed" or case.outcome != "rolled_back" or any(x["time_utc"] >= t["started_utc"] for x in case.previous):
+                self._end_trial(case, "superseded", "试验期间本案已经按新的结论处置，试验作废", summary)
+                continue
+            for cell in t["cells"]:
+                # 当初下发时从“比平时还好”回到平时水平的那一部分，回滚之后会原样好回去，不能算作异常随着回滚好转
+                kpis = self._service_only(case.suspects[cell])
+                benign = regained(shift_at(env.pm, cell, kpis, case.acted_at, started))
+                test = shift_at(env.pm, cell, kpis, started, now, expected=benign)
+                effect = rollback_class(test)
+                text = rollback_text(test, effect)
+                other = self._moved_together(case, cell, started) if effect == "recovered" else None
+                if other:
+                    effect, text = "confounded", f"{text}，但 {other} 在同一时刻也做了处置，分不清是谁的作用"
+                elif effect == "recovered":        # 检测窗口里还有回滚之前的数据，不要因此给它立案
+                    self._fixed_at[cell] = max(self._fixed_at.get(cell, started), started)
+                t["effects"][cell] = dict(effect=effect, text=text)
+            seen = {e["effect"] for e in t["effects"].values()}
+            detail = "；".join(f"{c}：{e['text']}" for c, e in t["effects"].items())
+            if "recovered" in seen:
+                self._end_trial(case, "confirmed", f"周边随着回滚好转，坐实是本次动作的副作用（{detail}）。修复不再重新下发，请人工换一种改法", summary)
+            elif seen == {"unchanged"}:
+                self._end_trial(case, "exonerated", f"回滚对周边没有作用，那些异常不是本次动作造成的（{detail}）。把原来的修复重新下发", summary)
+                self._reapply(case, summary)
+            elif seen <= {"unchanged", "confounded"}:
+                self._end_trial(case, "confounded", f"没有小区只随着回滚好转（{detail}）。把原来的修复重新下发再看一次：再变差就说明是本次动作造成的", summary)
+                self._reapply(case, summary)
+            else:
+                self._end_trial(case, "unclear", f"看不出回滚对周边有没有作用（{detail}），留给人工判断", summary)
+
+    def _moved_together(self, case: Case, cell: str, when: pd.Timestamp) -> str | None:
+        """同一时刻还有哪个案也下发或者回滚过、并且够得着这个小区。试验已经说明对这个小区没有作用的案不算。"""
+        for o in self.cases:
+            if o is case or cell not in o.watch or (o.trial or {}).get("effects", {}).get(cell, {}).get("effect") == "unchanged":
+                continue
+            if o.acted_at == when or any(e["event"] == "rolled_back" and pd.Timestamp(e["time_utc"]) == when for e in o.events):
+                return o.case_id
+        return None
+
+    @staticmethod
+    def _service_only(kpis: dict[str, dict]) -> dict[str, dict]:
+        return {k: v for k, v in kpis.items() if k in SERVICE_KPIS} or kpis
+
+    def _end_trial(self, case: Case, result: str, text: str, summary: dict):
+        now = self.env.now
+        case.trial.update(result=result, text=text, ended_utc=now.isoformat())
+        case.log(now, f"trial_{result}", text)
+        summary.setdefault("trials", []).append(dict(case_id=case.case_id, result=result))
+        self._say(now, f"{case.case_id} 回滚试验：{text}")
+        ticket = self._open_human_ticket(case)
+        if ticket is not None:
+            ticket.setdefault("notes", []).append(f"{now:%m-%d %H:%M} {text}")
+
+    def _reapply(self, case: Case, summary: dict):
+        """试验说明周边的异常与本次动作无关：把回滚掉的修复原样重新下发，重新过安全门，重新观察验证。"""
+        env, now, t = self.env, self.env.now, case.trial
+        again = [e for e in case.executed if e["change_id"] in t["change_ids"]]
+        moved = [e["action"] for e in again if not self._still_undone(e)]
+        plan = Plan(case.incident.incident_id, [Action(e["kind"], e["cell_id"], e.get("param"), e.get("value"), e.get("target")) for e in again],
+                    rationale="回滚试验没有发现这次修复影响周边，原样重新下发", source="reapply")
+        verdicts = [] if moved else self.gate.review(env, case.diagnosis, plan)
+        stop = next((v for v in verdicts if v.decision != "approve"), None)
+        if moved or stop:
+            why = (f"{'；'.join(moved)} 在回滚之后又被改过" if moved else f"安全门没有放行（{stop.action.describe()}：{stop.reason}）")
+            t["reapplied"] = False
+            case.log(now, "reapply_blocked", f"没有重新下发：{why}，留给人工")
+            ticket = self._open_human_ticket(case)
+            if ticket is not None:
+                ticket.setdefault("notes", []).append(f"{now:%m-%d %H:%M} 没有自动重新下发：{why}。建议人工恢复原来的修复")
+            self._say(now, f"{case.case_id} 没有重新下发：{why}")
+            return
+        first = len(case.executed)
+        for e, a in zip(again, plan.actions):
+            self._execute(case, a, redo=e["change_id"])
+        new = case.executed[first:]
+        if not all(e["ok"] for e in new):
+            self._rollback(case)            # 只下发成功了一部分：撤掉，保持回滚之后的状态，仍由人工处理
+            t["reapplied"] = False
+            case.log(now, "reapply_blocked", "重新下发没有全部成功，已撤掉，留给人工")
+            return
+        t["reapplied"] = True
+        case.state, case.outcome, case.acted_at, case.observe_round = "observing", "", now, 0
+        if self.flow.verify_snapshot:
+            # 分不清是谁的作用的那些小区，现在已经好转了：检测窗口里看到的是回滚之前的异常，不能算“本来就有的”，
+            # 否则它们在重新下发之后又变差时，验证会视而不见
+            again = self._second_look(case)
+            case.pre_existing = {k for k in self._snapshot(case) if k[0] not in again}
+        case.log(now, "reapplied", "；".join(e["action"] for e in new))
+        summary.setdefault("reapplied", []).append(case.case_id)
+        self._say(now, f"{case.case_id} 重新下发：" + "；".join(e["action"] for e in new))
+
+    def _still_undone(self, e: dict) -> bool:
+        """回滚掉的这一条，现在是不是还停在回滚之后的样子（没有被人改过）。"""
+        env = self.env
+        rec = next((c for c in env.changes() if c.get("change_id") == e["change_id"]), None)
+        if rec is None:
+            return False
+        cfg = env.config(rec["cell_id"])
+        if rec["param"] == "neighbor_add":
+            return rec["new"] not in cfg["neighbors"]
+        if rec["param"] == "neighbor_remove":
+            return rec["old"] in cfg["neighbors"]
+        return cfg["params"].get(rec["param"]) == rec["old"]
+
+    def _open_human_ticket(self, case: Case) -> dict | None:
+        return next((t for t in reversed(self.env.tickets) if t["ticket_id"] in case.tickets
+                     and t["team"] == HUMAN_TEAM and t["status"] == "open"), None)
+
+    def _withdraw_tickets(self, case: Case):
+        """重新下发之后验证通过：回滚时开的人工单不再需要，撤回。别的案也在用这张单时只记一笔，不关。"""
+        ticket = self._open_human_ticket(case) if case.trial is not None else None
+        if ticket is None:
+            return
+        now = self.env.now
+        shared = [o.case_id for o in self.cases if o is not case and o.state in ACTIVE and ticket["ticket_id"] in o.tickets]
+        ticket.setdefault("notes", []).append(f"{now:%m-%d %H:%M} {case.case_id} 原来的修复已重新下发并验证通过，"
+                                              + (f"这张单只剩 {'、'.join(shared)} 需要处理" if shared else "撤回这张单"))
+        if not shared:
+            ticket.update(status="closed", closed_utc=now.isoformat(), withdrawn=True)
+            case.log(now, "ticket_withdrawn", f"原来的修复已重新下发并验证通过，撤回人工单 {ticket['ticket_id']}")
+
+    def _rollback(self, case: Case, only_current: bool = False) -> list[dict]:
+        """only_current=True（补回滚）：参数在这之后又被别人改过的，不动它。返回实际回滚掉的下发。"""
+        env, now = self.env, self.env.now
+        undone = []
         for e in reversed(case.executed):
-            if not e["ok"] or not e["change_id"] or e["kind"] == "reset_cell":
+            if not e["ok"] or not e["change_id"] or e["kind"] == "reset_cell" or e["change_id"] in case.undone:
                 continue
             if only_current and not self._still_in_effect(e):
                 case.log(now, "rollback_skipped", f"{e['action']}：这个参数之后又被改过，不回滚")
                 continue
             r = call_tool(env, "rollback_change", dict(change_id=e["change_id"], dry_run=False))
             case.log(now, "rolled_back" if "error" not in r else "rollback_failed", e["action"] + (f"：{r.get('error')}" if "error" in r else ""))
+            if "error" not in r:
+                undone.append(e)
+                if self.flow.trial_rollback:        # 记下来，之后再验证、再回滚时不会把同一条又算一遍
+                    case.undone.add(e["change_id"])
         self.gate.record_rollback(env)
         self._say(now, f"{case.case_id} 处置无效，已回滚")
+        return undone[::-1]
 
     def _still_in_effect(self, e: dict) -> bool:
         """这一次下发的值现在是不是还在生效（之后没有被别的变更覆盖）。"""
@@ -933,11 +1396,15 @@ class ClosedLoop:
                 continue
             tickets = [dict(ticket_id=t, team=by_id[t]["team"], status=by_id[t]["status"], done_utc=by_id[t].get("done_utc"),
                             feedback=by_id[t].get("feedback")) for t in dict.fromkeys(c.tickets) if t in by_id]
-            acts = [dict(time_utc=iso(c.acted_at or c.opened_at), text=e["action"], ok=e["ok"])
-                    for e in c.executed if e["kind"] in WRITE_KINDS]
+            writes = [e for e in c.executed if e["kind"] in WRITE_KINDS]
+            if c.trial and c.trial.get("reapplied"):       # 重新下发过：只列现在这一次，时间也是这一次的
+                writes = writes[-len(c.trial["change_ids"]):]
+            acts = [dict(time_utc=iso(c.acted_at or c.opened_at), text=e["action"], ok=e["ok"]) for e in writes]
             closed = f"{c.closed_at:%m-%d %H:%M} " if c.closed_at is not None else ""
             last_close = next((e["detail"] for e in reversed(c.events) if e["event"] == "closed"), "")
-            if c.state == "observing":
+            if c.state == "observing" and c.trial:
+                status = "下发后因为周边有小区变差回滚过一次，回滚没有让它们好转，已重新下发，正在观察效果"
+            elif c.state == "observing":
                 status = "已下发，正在观察效果"
             elif c.state == "resolved":
                 status = f"{closed}验证通过，KPI 已恢复"
@@ -945,6 +1412,10 @@ class ClosedLoop:
                 status = f"{closed}关闭：{last_close}"
             elif c.state == "no_action":
                 status = "当时判为无需处置"
+            elif c.outcome == "rolled_back" and c.trial and c.trial["result"] is None:
+                status = "下发后周边有小区变差，已回滚，正在看它们是不是随着回滚好转"
+            elif c.outcome == "rolled_back" and c.trial and c.trial["result"] == "confirmed":
+                status = "下发后周边有小区变差，回滚之后它们随之好转，是那次下发的副作用，已转人工，仍在处理"
             elif c.outcome == "rolled_back":
                 status = "下发后验证无效，已回滚并转人工，仍在处理"
             elif c.outcome == "partial":

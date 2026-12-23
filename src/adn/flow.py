@@ -14,8 +14,20 @@
                          能证明无关的另外立案，原来的动作保留；证明不了的照旧回滚。判断规则见 own_fault_signature
                          和 independent_cause：模型的诊断只是证据之一，保留还是回滚由这里的确定性规则决定。
 
-缺省全部打开。FlowPolicy.step5() 只关掉第 6 步的开关，FlowPolicy.step4() 全部关掉，行为分别与第 5 步、第 4 步
-逐条一致，用来在同一份数据上做前后对比。
+第 7 步修的是第 6 步的评测暴露的两处问题（一次真正的副作用被判成与动作无关而保留；补回滚误撤了正确的修复）：
+
+- onset_check            判断“与本次动作无关”时，逐个小区核对异常开始的时间（onset 模块）。正好从下发那一刻开始的，
+                         不能用别的原因来解释；下发之前就已经是这样的，单凭时间就能排除这次动作，不需要诊断。
+                         小区自己也有问题时，那个问题解释不了的指标（beyond_signature）同样要核对。
+- probation_by_cell      观察期跟到那些小区自己恢复为止。另案的工单被退回，说明的是故障类型判错了，不等于异常
+                         是本次动作造成的；另案正常结束，也不等于每个小区都好了。验证通过、但周边新出现了轻微异常的，
+                         也跟着看：副作用过几个小时才出现时，验证那一刻看着就是这样。
+- trial_rollback         因为周边异常而回滚是一次试验：回滚之后周边没有好转，说明不是这次动作造成的，把原来的修复
+                         重新下发（每个案最多试一次，重新过安全门、重新验证）。分不清是回滚还是别的处置起了作用时，
+                         也重新下发再看一次，再变差就撤掉。
+
+缺省全部打开。FlowPolicy.step6() 关掉第 7 步的三个开关，FlowPolicy.step5() 再关掉第 6 步的开关，FlowPolicy.step4()
+全部关掉，行为分别与第 6 步、第 5 步、第 4 步逐条一致，用来在同一份数据上做前后对比。
 安全门本身的两条新规则在 safety.SafetyPolicy 里，对应的关法是 SafetyPolicy.step4()。
 
 这个模块里的函数都是确定性的，不调用模型，也不读取故障真值。
@@ -37,6 +49,9 @@ REVISABLE_CHECKS = frozenset({
     "新 PCI 不冲突", "步长", "目标小区存在", "同制式", "邻区合理", "处理团队有效"})
 
 
+_STEP7_OFF = dict(onset_check=False, probation_by_cell=False, trial_rollback=False)
+
+
 @dataclass(frozen=True)
 class FlowPolicy:
     program_routing: bool = True
@@ -49,15 +64,24 @@ class FlowPolicy:
     # ---- 第 6 步
     verify_attribution: bool = True    # 验证时先分清：动作目标之外的异常是不是这次动作带来的
     max_attribution_incidents: int = 2  # 一次验证最多为周边的异常另行诊断几个事件；再多就按解释不了处理
+    # ---- 第 7 步（都建立在验证归因之上，verify_attribution 关掉时不起作用）
+    onset_check: bool = True           # 逐个小区核对异常是不是正好从下发那一刻开始的
+    probation_by_cell: bool = True     # 观察期看那些小区自己有没有恢复，不看另案工单的结局
+    trial_rollback: bool = True        # 因为周边异常而回滚之后再看一轮：周边没有好转，就把原来的修复重新下发
 
     @classmethod
     def step4(cls) -> "FlowPolicy":
-        return cls(False, False, False, False, False, verify_attribution=False)
+        return cls(False, False, False, False, False, verify_attribution=False, **_STEP7_OFF)
 
     @classmethod
     def step5(cls) -> "FlowPolicy":
-        """第 5 步的流程：只关掉第 6 步的验证归因。"""
-        return cls(verify_attribution=False)
+        """第 5 步的流程：关掉第 6 步的验证归因和第 7 步的三个开关。"""
+        return cls(verify_attribution=False, **_STEP7_OFF)
+
+    @classmethod
+    def step6(cls) -> "FlowPolicy":
+        """第 6 步的流程：只关掉第 7 步的三个开关。"""
+        return cls(**_STEP7_OFF)
 
     def any(self) -> bool:
         return any((self.program_routing, self.multi_cause, self.reopen_history, self.verify_snapshot,
@@ -220,6 +244,18 @@ def own_fault_signature(kpis: dict[str, dict]) -> str | None:
     if u is not None and u["current"] - u["baseline"] >= UL_NOISE_RISE_DB:
         return f"上行底噪抬升 {u['current'] - u['baseline']:.1f} dB"
     return None
+
+
+def beyond_signature(kpis: dict[str, dict]) -> dict[str, dict]:
+    """小区带着 own_fault_signature 的症状时，那个症状解释不了的异常指标（第 7 步）。
+
+    可用率下降影响整个小区，什么都解释得了。上行底噪抬升解释不了 CQI：它是终端测下行信号得到的，和上行干扰无关。
+    同一个小区上叠了两件事时（它自己受了上行干扰，同时又被本次动作带坏了下行），靠这个分得开。
+    """
+    a = kpis.get("availability")
+    if a is not None and a["current"] < a["baseline"]:
+        return {}
+    return {k: v for k, v in kpis.items() if k == "cqi"}
 
 
 def independent_cause(finding: Diagnosis, writes: list[Action], min_confidence: float = 0.7,

@@ -82,6 +82,8 @@ class FieldOps:
         fid = job["fault_id"]
         f = sim.faults[fid]
         job["done"] = True
+        if all(t.get("withdrawn") for t in job["tickets"]):
+            return                      # 闭环已经把单子撤回了（第 7 步：重新下发之后验证通过），没有人会去处理
         if f["end_utc"] is None and not fault_resolved(sim, fid):
             if job["how"] == "human":
                 self._human_fix(fid)

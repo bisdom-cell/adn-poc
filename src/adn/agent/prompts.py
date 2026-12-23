@@ -153,10 +153,12 @@ def render_verification(ev: dict) -> str:
         return ""
     recs = "；".join(f"{short_time(c['time_utc'])} {c['cell_id']} 的 {c['param']} 由 {c.get('old')} 改为 {c.get('new')}（{c.get('operator')}）"
                     for c in v.get("changes") or [])
+    onsets = "；".join(f"{c} {t}" for c, t in (v.get("onsets") or {}).items())     # 第 7 步
     return _section("本事件的来历", (
         f"这些小区的异常是在验证 {v['case_id']} 的处置效果时发现的。{v['case_id']} 在 {short_time(v['acted_utc'])} 下发了："
         f"{'；'.join(v['actions'])}。" + (f"变更日志里对应的记录：{recs}。" if recs else "") +
         f"下发之后，被修改的小区（{'、'.join(v['cells'])}）自己的指标已经恢复，而本事件的小区出现了新的异常，或者一直没有恢复。\n"
+        + (f"程序按 15 分钟的粒度核对过这些异常是什么时候开始的：{onsets}。\n" if onsets else "") +
         "请判断本事件的根因。如果就是那次下发造成的（起始时间、范围和被改动的参数对得上），root_cause_cell 填被修改的小区，"
         "并把那次下发填进 suspect_change；如果是另一个独立的故障，按它自己的直接证据照常诊断。"
         "系统会根据你的结论决定保留还是回滚那次下发：证据不足时选 unknown，不要勉强归因。"))

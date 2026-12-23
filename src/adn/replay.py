@@ -123,6 +123,8 @@ def build_replay(env: NetworkEnv, loop, card: dict, watch, meta: dict | None = N
             **({"spawned_from": c.spawned_from} if c.spawned_from else {}),
             **({"attribution": {k: c.attribution[k] for k in ("independent", "cells", "probation", "settled", "text")}}
                if c.attribution else {}),
+            **({"trial": {k: c.trial.get(k) for k in ("started_utc", "ended_utc", "source", "cells", "result", "reapplied", "text")}}
+               if c.trial else {}),
             window_hours=inc.window_hours, n_cells=len(mine),
             sites=[x for x in inc.sites if c.scope is None or x in {site_of(m) for m in mine}],
             root_site=root_site or site_of(top), top_cell=top,
@@ -179,6 +181,7 @@ def case_timeline(case: dict) -> list[dict]:
     phase（处置到哪一步）：open 刚立案 / observing 已下发、验证中 / ticketed 已派单 / pending 等批准或推迟 /
     done 已恢复并关闭 / merged 并案 / skipped 根因已处置 / nofault 判为无需处置。
     channel（由谁处置）：auto Agent 自动 / field 专业团队 / human 转人工。
+    rolled_back：下发过、现在是回滚掉的状态。trial（第 7 步）：回滚试验的进展，running / confirmed / ...，没有试验时不出现。
     """
     kinds = {e["action"]: e["kind"] for e in case.get("executed", [])}
     verdicts = {v["action"]: v for v in case.get("verdicts", [])}
@@ -191,7 +194,7 @@ def case_timeline(case: dict) -> list[dict]:
             return "human" if is_human(v) else "field"
         return "human" if text.startswith("派单给 optimization") else "field"
 
-    phase, channel, rolled = None, None, False
+    phase, channel, rolled, trial = None, None, False, None
     out: list[dict] = []
     for e in case.get("events", []):
         ev, text = e["event"], e.get("detail", "")
@@ -222,6 +225,14 @@ def case_timeline(case: dict) -> list[dict]:
             phase, channel = "done", "auto"
         elif ev == "rolled_back":
             rolled = True
+        elif ev == "trial_started":
+            trial = "running"
+        elif ev.startswith("trial_"):
+            trial = ev.split("_", 1)[1]
+        elif ev == "reapplied":              # 回滚掉的修复又重新下发了
+            phase, channel, rolled, trial = "observing", "auto", False, None
+        elif ev == "reapply_blocked":
+            phase, channel = "ticketed", "human"
         elif ev == "merged":
             phase, channel = "merged", None
         elif ev == "skipped":
@@ -230,7 +241,7 @@ def case_timeline(case: dict) -> list[dict]:
             phase = "nofault" if text == "无需处置" else "done"
         else:
             continue
-        step = dict(t=e["time_utc"], phase=phase, channel=channel, rolled_back=rolled)
+        step = dict(t=e["time_utc"], phase=phase, channel=channel, rolled_back=rolled, **({"trial": trial} if trial else {}))
         if out and out[-1]["t"] == step["t"]:
             out[-1] = step
         else:

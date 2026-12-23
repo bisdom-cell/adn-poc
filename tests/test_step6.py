@@ -1,7 +1,7 @@
 """第 6 步：验证环节先分清“动作的副作用”和“另一个独立的故障”。模型用测试替身代替，不联网。
 
-每个场景都成对地检查：第 6 步的缺省行为是什么，FlowPolicy.step5() 关掉之后是不是和原来一样。
-场景都是同一个小网络：一个小区的功率被误调低，闭环把它改回去（正确的修复），然后看验证环节怎么判。
+每个场景都成对地检查：第 6 步的行为是什么（FlowPolicy.step6()，第 7 步的改动关掉），FlowPolicy.step5() 再关掉之后
+是不是和原来一样。第 7 步的缺省行为见 test_step7.py。场景都是同一个小网络：一个小区的功率被误调低，闭环把它改回去（正确的修复），然后看验证环节怎么判。
 """
 import argparse
 import hashlib
@@ -57,17 +57,17 @@ class Recording:
         return self.inner.diagnose(env, inc, ev)
 
 
-def fix_then(flow, second=None, stress=None, claim=None, cycles=2, delay=8, verify=True):
-    """功率被误调低的小区由闭环改回去；之后 second 指定的故障出现在最近的邻站小区上（下发 2 小时之后），
-    或者由 stress 指定的考题生成器安排。验证发生在下发 6 小时之后，再往后跑 cycles 个周期。
-    verify=False 时停在验证之前。"""
+def fix_then(flow, second=None, stress=None, claim=None, cycles=2, delay=8, verify=True, first="tx_power_drop", on_victim=False):
+    """功率被误调低（或者 first 指定的故障）的小区由闭环修好；之后 second 指定的故障出现在最近的邻站小区上
+    （下发 2 小时之后），或者由 stress 指定的考题生成器安排，也可以两样都有。on_victim=True 时 second 就出在考题的
+    受害小区上。验证发生在下发 6 小时之后，再往后跑 cycles 个周期。verify=False 时停在验证之前。"""
     env = NetworkEnv.live(n_sites=60, history_days=2, n_faults=0, seed=21, horizon_days=6, persistent=True)
     w = SimpleNamespace(env=env, ops=FieldOps(env))
     w.watch = FaultWatch(env, w.ops)
     w.cell = max(env.sim.topo.layer("LTE"), key=lambda c: c.density).cell_id
     w.near = env.nearby_cells(w.cell, 6)[0]["cell_id"]
     rng = np.random.default_rng(3)
-    w.fault = inject_fault(env.sim, "tx_power_drop", w.cell, rng)
+    w.fault = inject_fault(env.sim, first, w.cell, rng)
     env.advance(24)
     w.stress = ActionStress(env, seed=1, **stress) if stress else None
     w.diagnoser = Recording(claim)
@@ -82,7 +82,7 @@ def fix_then(flow, second=None, stress=None, claim=None, cycles=2, delay=8, veri
     w.second = None
     if second:
         env.advance(delay)
-        w.second = inject_fault(env.sim, second, w.near, rng)
+        w.second = inject_fault(env.sim, second, w.stress.events[0]["victim"] if on_victim else w.near, rng)
         env.advance(24 - delay)
     else:
         env.advance(24)
@@ -138,13 +138,13 @@ def test_a_diagnosis_proves_independence_only_when_the_action_could_not_have_cau
 
 
 def test_flow_presets_differ_only_in_the_new_switch():
-    new, s5, s4 = FlowPolicy().to_dict(), FlowPolicy.step5().to_dict(), FlowPolicy.step4().to_dict()
-    assert new["verify_attribution"] and not s5["verify_attribution"] and not s4["verify_attribution"]
-    assert {k for k in new if new[k] != s5[k]} == {"verify_attribution"}
+    s6, s5, s4 = FlowPolicy.step6().to_dict(), FlowPolicy.step5().to_dict(), FlowPolicy.step4().to_dict()
+    assert s6["verify_attribution"] and not s5["verify_attribution"] and not s4["verify_attribution"]
+    assert {k for k in s6 if s6[k] != s5[k]} == {"verify_attribution"}
     assert FlowPolicy.step5().any() and not FlowPolicy.step4().any()
     ns = lambda compat: argparse.Namespace(compat=compat, autonomy="auto", min_confidence=0.7,   # noqa: E731
                                            standing_alarm_days=None, diagnoser="rules", planner="template", mode="guided")
-    assert agent_cli._components(ns(None))[3] == FlowPolicy()
+    assert agent_cli._components(ns("step6"))[3] == FlowPolicy.step6()
     assert agent_cli._components(ns("step5"))[3] == FlowPolicy.step5()
     assert agent_cli._components(ns("step4"))[3] == FlowPolicy.step4()
 
@@ -159,7 +159,7 @@ def test_step5_prompts_and_tools_are_frozen():
 # ---------------------------------------------------------------- 修复之后，附近出了一个带“自己出问题”症状的新故障
 @pytest.fixture(scope="module")
 def interference_after_fix():
-    return fix_then(FlowPolicy(), "ul_interference")
+    return fix_then(FlowPolicy.step6(), "ul_interference")
 
 
 def test_fix_is_kept_when_the_new_anomaly_carries_its_own_signature(interference_after_fix):
@@ -234,7 +234,7 @@ def test_fault_watch_without_fieldops_still_restarts_the_clock():
 # ---------------------------------------------------------------- 新故障没有明显的症状特征：另行诊断，观察期
 @pytest.fixture(scope="module")
 def sleeping_after_fix():
-    return fix_then(FlowPolicy(), "sleeping_cell")
+    return fix_then(FlowPolicy.step6(), "sleeping_cell")
 
 
 def test_fix_is_kept_on_probation_when_a_separate_diagnosis_names_another_cause(sleeping_after_fix):
@@ -264,7 +264,7 @@ def test_fix_is_kept_on_probation_when_a_separate_diagnosis_names_another_cause(
 def test_two_verifications_in_one_cycle_share_one_separate_diagnosis():
     """同一个周期里两个案的验证都碰到同一个邻区时，只另行诊断一次：后一个直接用前一个的结论，
     立案也只立一个，这个案的结局同时决定两边的观察期。这里用同一个案连着归因两次来模拟。"""
-    w = fix_then(FlowPolicy(), "sleeping_cell", verify=False)
+    w = fix_then(FlowPolicy.step6(), "sleeping_cell", verify=False)
     first = w.loop._attribute(w.case, 6.0)
     second = w.loop._attribute(w.case, 6.0)
     inline = [c for c in w.diagnoser.calls if c.verification]
@@ -296,7 +296,7 @@ def test_verification_context_reaches_the_model_only_for_incidents_found_during_
 
 
 # ---------------------------------------------------------------- 动作真的带坏了邻区：必须回滚
-@pytest.mark.parametrize("flow", [FlowPolicy(), FlowPolicy.step5()], ids=["step6", "step5"])
+@pytest.mark.parametrize("flow", [FlowPolicy.step6(), FlowPolicy.step5()], ids=["step6", "step5"])
 def test_a_real_side_effect_is_rolled_back_in_both_flows(flow):
     w = fix_then(flow, stress=dict(side_effect=1.0), cycles=0)
     ev = w.stress.events[0]
@@ -321,7 +321,7 @@ def test_a_real_side_effect_is_rolled_back_in_both_flows(flow):
 
 
 def test_a_diagnosis_that_points_back_at_the_action_does_not_save_it():
-    w = fix_then(FlowPolicy(), stress=dict(side_effect=1.0), cycles=0,
+    w = fix_then(FlowPolicy.step6(), stress=dict(side_effect=1.0), cycles=0,
                  claim=lambda inc: ("overshoot", "S0001-LTE-1", 0.9))
     assert w.cell == "S0001-LTE-1" and w.case.outcome == "rolled_back"
     assert "指回了刚修改过的小区" in w.case.attribution["text"] and w.stress.scorecard(w.loop)["summary"]["side_effects_kept"] == 0
@@ -330,7 +330,7 @@ def test_a_diagnosis_that_points_back_at_the_action_does_not_save_it():
 def test_wrong_attribution_is_rolled_back_once_the_spawned_case_is_refuted():
     """诊断方把动作的副作用错判成邻区自己的天馈故障（置信度够高）：当时保留了变更，另案派了现场单。
     现场团队退单之后，判定的依据不成立，邻区仍然异常，于是把原来的动作补回滚、转人工。"""
-    w = fix_then(FlowPolicy(), stress=dict(side_effect=1.0), cycles=2, claim=lambda inc: ("vswr", inc.cell_ids[0], 0.9))
+    w = fix_then(FlowPolicy.step6(), stress=dict(side_effect=1.0), cycles=2, claim=lambda inc: ("vswr", inc.cell_ids[0], 0.9))
     case, att = w.case, w.case.attribution
     victim = w.stress.events[0]["victim"]
     spawned = next(c for c in w.loop.cases if c.spawned_from == case.case_id)
@@ -364,7 +364,7 @@ def test_wrong_attribution_is_rolled_back_once_the_spawned_case_is_refuted():
 
 
 def test_deferred_rollback_leaves_alone_a_parameter_someone_changed_since():
-    w = fix_then(FlowPolicy(), cycles=0)
+    w = fix_then(FlowPolicy.step6(), cycles=0)
     case = w.case
     e = next(x for x in case.executed if x["kind"] == "set_param")
     assert case.outcome == "auto_resolved" and case.attribution is None and w.loop._still_in_effect(e)
@@ -377,7 +377,7 @@ def test_deferred_rollback_leaves_alone_a_parameter_someone_changed_since():
 
 
 # ---------------------------------------------------------------- 考题生成器
-@pytest.mark.parametrize("flow,kept", [(FlowPolicy(), 1), (FlowPolicy.step5(), 0)], ids=["step6", "step5"])
+@pytest.mark.parametrize("flow,kept", [(FlowPolicy.step6(), 1), (FlowPolicy.step5(), 0)], ids=["step6", "step5"])
 def test_chained_fault_follows_the_action_and_is_scored_by_whether_the_fix_survived(flow, kept):
     assert {"ul_interference", "sleeping_cell", "transport_flap", "missing_neighbor"} <= set(CHAIN_TYPES)
     w = fix_then(flow, stress=dict(chained=1.0, chain_types=("ul_interference",)), cycles=0)

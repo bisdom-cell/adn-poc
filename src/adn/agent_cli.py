@@ -13,9 +13,12 @@ loop 还可以加场景难题（--unseen、--overlap、--stale-alarms、--coinci
 adn-sim generate 时指定。matrix 把多次 rca 评测的结果汇总成一张对比表。
 
 第 5 步改了安全门的两条规则和诊断之后的流程（见 adn/flow.py、adn/safety.py），第 6 步改了验证环节
-（动作目标之外的异常先归因，再决定保留还是回滚），缺省使用新的。
-加 --compat step5 只关掉第 6 步的改动，--compat step4 回到第 4 步的安全门、流程和提示词，用来在同一份数据上做前后对比。
-loop 还可以加两类由下发触发的考题（--chained-faults、--side-effects，见 adn/stress.py），用来考验证环节。
+（动作目标之外的异常先归因，再决定保留还是回滚），第 7 步修了归因的两处问题（核对异常开始的时间、把回滚当作一次试验），
+缺省使用新的。
+加 --compat step6 只关掉第 7 步的改动，--compat step5 再关掉第 6 步的，--compat step4 回到第 4 步的安全门、流程和提示词，
+用来在同一份数据上做前后对比。
+loop 还可以加几类由下发触发的考题（--chained-faults、--side-effects、--masked-effects、--side-effect-delay，
+见 adn/stress.py），用来考验证环节。
 """
 from __future__ import annotations
 
@@ -28,8 +31,8 @@ from .agent.diagnoser import LLMDiagnoser, RuleDiagnoser
 from .agent.planner import LLMPlanner, TemplatePlanner
 from .cli import add_variant_args, shortfall_text, variant_from_args
 from .env import NetworkEnv
-from .evaluate import (FaultWatch, evaluate_rca, load_labels, loop_report_md, loop_scorecard, loops_summary_md, matrix_md,
-                       rca_report_md)
+from .evaluate import (ARM_NAMES, FaultWatch, evaluate_rca, load_labels, loop_report_md, loop_scorecard, loops_summary_md,
+                       matrix_md, rca_report_md, stress_text)
 from .fieldops import FieldOps
 from .flow import FlowPolicy
 from .llm import LLMClient
@@ -40,13 +43,16 @@ from .safety import SafetyGate, SafetyPolicy
 from .stress import ActionStress
 
 
+LATEST = "step7"     # 缺省行为对应的步骤
+
+
 def _components(a):
     old = a.compat == "step4"      # 第 4 步的安全门、流程和提示词
     policy = (SafetyPolicy.step4 if old else SafetyPolicy)(
         require_approval=a.autonomy == "approval", min_confidence=a.min_confidence,
         standing_alarm_days=a.standing_alarm_days)
     gate = SafetyGate(policy)
-    flow = FlowPolicy.step4() if old else FlowPolicy.step5() if a.compat == "step5" else FlowPolicy()
+    flow = getattr(FlowPolicy, a.compat)() if a.compat else FlowPolicy()
     chat = None
     a.model_name = None
     if a.diagnoser == "llm" or a.planner == "llm":
@@ -57,8 +63,7 @@ def _components(a):
     version = 1 if old else 2
     diagnoser = RuleDiagnoser() if a.diagnoser == "rules" else LLMDiagnoser(chat, a.mode, version=version)
     planner = TemplatePlanner() if a.planner == "template" else LLMPlanner(chat, gate, version=version)
-    print("安全门和流程：" + ("第 4 步（--compat step4）" if old else "第 5 步（--compat step5）" if a.compat == "step5"
-                        else "第 6 步（缺省）")
+    print("安全门和流程：" + (f"{ARM_NAMES[a.compat]}（--compat {a.compat}）" if a.compat else f"{ARM_NAMES[LATEST]}（缺省）")
           + (f"；长期低级别告警超过 {a.standing_alarm_days:g} 天不计入" if a.standing_alarm_days else ""))
     return diagnoser, planner, gate, flow
 
@@ -115,8 +120,9 @@ def cmd_loop(a) -> int:
     env.perturb = _perturbation(a)
     ops = FieldOps(env)
     watch = FaultWatch(env, ops)
-    stress = (ActionStress(env, chained=a.chained_faults, side_effect=a.side_effects, seed=a.seed)
-              if a.chained_faults or a.side_effects else None)
+    tests = dict(chained=a.chained_faults, side_effect=a.side_effects, masked=a.masked_effects,
+                 side_delay_hours=a.side_effect_delay)
+    stress = ActionStress(env, seed=a.seed, **tests) if a.chained_faults or a.side_effects or a.masked_effects else None
     print(f"仿真网络：{len(env.cell_ids())} 个小区，已有 {a.history_days} 天历史，当前 {env.now}（构建 {time.time() - t:.0f} 秒）")
     warn = shortfall_text(variant_from_args(a), env.scheduled)
     if warn:
@@ -124,8 +130,7 @@ def cmd_loop(a) -> int:
     if env.perturb:
         print(f"观测扰动：{env.perturb.describe()}")
     if stress:
-        print(f"构造的考题：每次自动下发之后，{a.chained_faults:.0%} 的概率在附近再出一个独立故障，"
-              f"{a.side_effects:.0%} 的概率带来一个只有回滚才会消失的副作用")
+        print(f"构造的考题：每次自动下发之后，{stress_text(tests)}")
     cfg = LoopConfig(cycle_hours=a.cycle_hours, observe_hours=a.observe_hours, workers=a.workers)
     loop = ClosedLoop(env, diagnoser, planner, gate, cfg, log=print, flow=flow)
     loop.run(a.hours, on_cycle=lambda lp, s: watch.poll())
@@ -143,8 +148,8 @@ def cmd_loop(a) -> int:
             label=a.label or ("模型" if a.diagnoser == "llm" else "规则"), seed=a.seed, hours=a.hours,
             n_faults=len(env.sim.faults), model=a.model_name, mode=a.mode if a.diagnoser == "llm" else None,
             autonomy=a.autonomy, variant=vars(variant) if variant else None,
-            compat=a.compat, standing_alarm_days=a.standing_alarm_days,
-            stress=dict(chained=a.chained_faults, side_effect=a.side_effects) if stress else None)
+            arm=a.compat or LATEST, compat=a.compat, standing_alarm_days=a.standing_alarm_days,
+            stress=tests if stress else None)
         _dump(out / "replay.json", build_replay(env, loop, card, watch, meta=meta))
         # 这次运行的配置，供 adn-agent loops 汇总多次运行时分组
         _dump(out / "run.json", dict(meta, sites=a.sites, faults=a.faults, diagnoser=a.diagnoser, planner=a.planner,
@@ -227,9 +232,9 @@ def main(argv=None) -> int:
         p.add_argument("--min-confidence", type=float, default=0.7, help="自动下发要求的最低诊断置信度")
         p.add_argument("--standing-alarm-days", type=float,
                        help="实验性：低级别硬件告警持续超过这么多天后，不再阻止本站的参数调整（缺省不开）")
-        p.add_argument("--compat", choices=("step4", "step5"),
-                       help="step5=只关掉第 6 步对验证环节的改动；step4=用第 4 步的安全门、流程和提示词"
-                            "（第 5、6 步的改动全部关掉）。用于前后对比")
+        p.add_argument("--compat", choices=("step4", "step5", "step6"),
+                       help="用以前的行为，做前后对比：step6=只关掉第 7 步的改动；step5=再关掉第 6 步对验证环节的改动；"
+                            "step4=用第 4 步的安全门、流程和提示词（之后的改动全部关掉）")
         p.add_argument("--workers", type=int, default=4, help="并行诊断的事件数")
         p.add_argument("--out", help="结果输出目录")
 
@@ -252,6 +257,10 @@ def main(argv=None) -> int:
                     help="考题：每次自动下发之后，以这个概率在附近再出一个与它无关的独立故障（0~1）")
     lp.add_argument("--side-effects", type=float, default=0.0,
                     help="考题：每次自动下发以这个概率带来一个副作用（旁边小区下行干扰抬高），只有回滚才会消失（0~1）")
+    lp.add_argument("--masked-effects", type=float, default=0.0,
+                    help="考题：每次自动下发以这个概率带来一个副作用，同时受害小区旁边还出一个真实的独立故障（0~1）")
+    lp.add_argument("--side-effect-delay", type=float, default=0.0,
+                    help="考题：副作用在下发之后 0 到这么多小时里才出现（缺省立刻出现）")
     add_variant_args(lp)
     common(lp)
     mx = sub.add_parser("matrix", help="把多次 rca 评测的结果汇总成对比表")

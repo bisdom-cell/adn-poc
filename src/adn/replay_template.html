@@ -306,10 +306,13 @@ tr.pick:hover td { background: var(--inset); }
     'pending|auto': ['等待批准或推迟执行', '待执行'], 'merged': ['并入同根因的事件', '并案'],
     'skipped': ['根因已处置，不重复操作', '已处置'], 'nofault': ['判为无需处置', '无需处置'], 'done': ['已关闭', '已关闭'],
   };
+  // 第 7 步：因为周边异常而回滚的，当作一次试验
+  const ROLLED = { running: '（周边有小区变差，已回滚，正在看它们会不会随之好转）', confirmed: '（带来了副作用，已回滚）',
+    unclear: '（周边有小区变差，已回滚）', superseded: '（已回滚）', exonerated: '（已回滚）', confounded: '（已回滚）' };
   const phaseText = (st, short) => {
     if (!st) return '';
     const v = PHASE[st.phase + '|' + st.channel] || PHASE[st.phase] || [st.phase, st.phase];
-    return v[short ? 1 : 0] + (st.rolled_back && !short ? '（自动处置无效，已回滚）' : '');
+    return v[short ? 1 : 0] + (st.rolled_back && !short ? (ROLLED[st.trial] || '（自动处置无效，已回滚）') : '');
   };
   const EVENT = {
     detected: '立案', diagnosed: '诊断', planned: '方案', executed: '执行', execute_failed: '执行失败', gate_reject: '安全门拒绝',
@@ -320,6 +323,10 @@ tr.pick:hover td { background: var(--inset); }
     rerouted: '程序改派', rechecked: '复查新告警', rediagnosed: '重新诊断',
     attributed: '周边异常：与本次动作无关', not_attributed: '周边异常：不能证明无关', attribution_confirmed: '观察期结束',
     attribution_refuted: '依据被推翻，补回滚', rollback_skipped: '不回滚',
+    released: '其余异常另案处理', minor_watch: '周边有轻微异常，先跟着看', attribution_checked: '观察期核对', attribution_untested: '依据被推翻，不再处置', verify_waiting: '等别的案的试验结论',
+    trial_started: '开始回滚试验', trial_confirmed: '试验结论：是副作用', trial_exonerated: '试验结论：与本次动作无关',
+    trial_confounded: '试验结论：分不清', trial_unclear: '试验结论：看不出来', trial_superseded: '试验作废',
+    reapplied: '重新下发', reapply_blocked: '没有重新下发', ticket_withdrawn: '撤回人工单',
   };
   const RESOLVED = { auto: 'Agent 自动修复', field: '派单，现场修复', human: '转人工后修复', redispatch: '转人工后改派，现场修复' };
   const RES_CH = { auto: 'auto', field: 'field', human: 'human', redispatch: 'human' };
@@ -675,6 +682,7 @@ tr.pick:hover td { background: var(--inset); }
 
   // ---- 事件详情
   function fmtKpi(r, k, v) { return v == null ? '–' : r.percent_kpis.includes(k) ? (v * 100).toFixed(2) + '%' : String(+Number(v).toFixed(2)); }
+  const unrelated = p => !p || !p.attribution || (p.attribution.independent && !p.trial);
   function renderDetail() {
     const r = run(), c = r.caseById[S.caseId];
     refs.cursors = []; refs.evs = [];
@@ -690,8 +698,9 @@ tr.pick:hover td { background: var(--inset); }
       d.evidence.length ? h('ul', null, d.evidence.map(e => h('li', { text: e }))) : null,
       (c.previous || []).map(p => h('p', { class: 'kv', text: `${fmt(T(p.time_utc))} 出现新告警后重新诊断。原结论：${p.name || p.type}，根因小区 ${p.cell || '-'}，置信度 ${num(p.confidence, 2)}` })),
       c.siblings && c.siblings.length ? h('p', { class: 'kv', text: `同一个事件里还有别的独立根因，各自立案、各自过安全门：${c.siblings.join('、')}` }) : null,
-      c.spawned_from ? h('p', { class: 'kv', text: `这些小区的异常是验证 ${c.spawned_from} 的处置效果时发现的，判定与那次下发无关，另行立案` }) : null,
-      c.attribution ? h('p', { class: 'kv', text: c.attribution.text }) : null));
+      c.spawned_from ? h('p', { class: 'kv', text: `这些小区的异常是验证 ${c.spawned_from} 的处置效果时发现的，${unrelated(r.caseById[c.spawned_from]) ? '判定与那次下发无关，' : ''}另行立案` }) : null,
+      c.attribution ? h('p', { class: 'kv', text: c.attribution.text }) : null,
+      c.trial && c.trial.text ? h('p', { class: 'kv', text: `回滚试验（${fmt(T(c.trial.started_utc))} 开始）：${c.trial.text}` }) : null));
 
     if (S.truth) {
       left.push(h('div', { class: 'blk' }, h('h3', { text: '对照真值（系统运行时看不到）' }),
