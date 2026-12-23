@@ -1,0 +1,80 @@
+[
+ {
+  "case": "C022",
+  "now": "2026-12-06 00:00:00+00:00",
+  "acted": "2026-12-05 18:00:00+00:00",
+  "recs": [
+   [
+    "S0100-LTE-2",
+    "e_tilt_deg",
+    0.0,
+    5.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0100-LTE-2:drop_rate",
+   "S0096-LTE-1:cqi",
+   "S0136-LTE-3:cqi",
+   "S0136-LTE-1:cqi",
+   "S0096-LTE-3:cqi",
+   "S0096-LTE-2:cqi"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": 6.1,
+  "eased": -0.0,
+  "se": 0.015,
+  "cuts": [
+   -23,
+   -5,
+   0,
+   20
+  ],
+  "levels": {
+   "S0100-LTE-2:drop_rate": {
+    "before": 0.008,
+    "after": 0.005,
+    "jump": -0.003,
+    "jse": 0.007
+   },
+   "S0096-LTE-1:cqi": {
+    "before": 0.131,
+    "after": -0.069,
+    "jump": -0.201,
+    "jse": 0.167
+   },
+   "S0136-LTE-3:cqi": {
+    "before": 0.501,
+    "after": -0.104,
+    "jump": -0.604,
+    "jse": 0.178
+   },
+   "S0136-LTE-1:cqi": {
+    "before": 0.556,
+    "after": 0.054,
+    "jump": -0.502,
+    "jse": 0.164
+   },
+   "S0096-LTE-3:cqi": {
+    "before": 10.983,
+    "after": 11.054,
+    "jump": 0.072,
+    "jse": 0.161
+   },
+   "S0096-LTE-2:cqi": {
+    "before": 0.465,
+    "after": -0.12,
+    "jump": -0.585,
+    "jse": 0.193
+   }
+  },
+  "strict": false,
+  "loose": false
+ }
+]

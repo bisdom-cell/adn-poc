@@ -1,0 +1,66 @@
+[
+ {
+  "case": "C003",
+  "now": "2026-12-04 06:00:00+00:00",
+  "acted": "2026-12-04 00:00:00+00:00",
+  "recs": [
+   [
+    "S0054-NR-2",
+    "tx_power_dbm",
+    42.0,
+    49.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0054-NR-2:rrc_sr",
+   "S0054-NR-2:cqi",
+   "S0054-NR-2:drop_rate",
+   "S0054-NR-2:users"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": 68.8,
+  "eased": -0.52,
+  "se": 0.081,
+  "cuts": [
+   -5,
+   -3,
+   0,
+   18
+  ],
+  "levels": {
+   "S0054-NR-2:rrc_sr": {
+    "before": 0.111,
+    "after": 0.073,
+    "jump": -0.037,
+    "jse": 0.011
+   },
+   "S0054-NR-2:cqi": {
+    "before": 1.592,
+    "after": 5.625,
+    "jump": 4.033,
+    "jse": 0.243
+   },
+   "S0054-NR-2:drop_rate": {
+    "before": 0.032,
+    "after": 0.057,
+    "jump": 0.025,
+    "jse": 0.011
+   },
+   "S0054-NR-2:users": {
+    "before": 0.202,
+    "after": 0.076,
+    "jump": -0.126,
+    "jse": 0.083
+   }
+  },
+  "strict": false,
+  "loose": false
+ }
+]

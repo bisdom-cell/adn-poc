@@ -1,0 +1,129 @@
+[
+ {
+  "case": "C025",
+  "now": "2026-12-07 00:00:00+00:00",
+  "acted": "2026-12-06 18:00:00+00:00",
+  "recs": [
+   [
+    "S0086-UMTS-3",
+    "tx_power_dbm",
+    35.0,
+    43.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0086-UMTS-3:rrc_sr",
+   "S0086-UMTS-3:cqi",
+   "S0086-UMTS-3:drop_rate",
+   "S0086-UMTS-3:users"
+  ],
+  "skipped": [],
+  "logged": [
+   false
+  ],
+  "normal": [
+   true
+  ],
+  "gain": 43.5,
+  "eased": 1.1,
+  "se": 0.11,
+  "cuts": [
+   -8,
+   -5,
+   0,
+   2
+  ],
+  "levels": {
+   "S0086-UMTS-3:rrc_sr": {
+    "before": 0.187,
+    "after": 0.032,
+    "jump": -0.155,
+    "jse": 0.041
+   },
+   "S0086-UMTS-3:cqi": {
+    "before": 2.001,
+    "after": -0.108,
+    "jump": -2.11,
+    "jse": 0.263
+   },
+   "S0086-UMTS-3:drop_rate": {
+    "before": 0.015,
+    "after": 0.014,
+    "jump": -0.001,
+    "jse": 0.021
+   },
+   "S0086-UMTS-3:users": {
+    "before": 0.21,
+    "after": -0.525,
+    "jump": -0.735,
+    "jse": 0.108
+   }
+  },
+  "strict": false,
+  "loose": false
+ },
+ {
+  "case": "C030",
+  "now": "2026-12-07 18:00:00+00:00",
+  "acted": "2026-12-07 12:00:00+00:00",
+  "recs": [
+   [
+    "S0005-LTE-1",
+    "a3_offset_db",
+    -1.0,
+    3.0
+   ],
+   [
+    "S0005-LTE-1",
+    "hysteresis_db",
+    0.0,
+    1.0
+   ]
+  ],
+  "result": "log",
+  "series": [
+   "S0005-LTE-1:ho_sr",
+   "S0005-LTE-1:drop_rate",
+   "S0005-LTE-1:ho_att_per_sess"
+  ],
+  "skipped": [],
+  "logged": [
+   true,
+   true
+  ],
+  "normal": [
+   true,
+   true
+  ],
+  "gain": 318.3,
+  "eased": 0.99,
+  "se": 0.047,
+  "cuts": [
+   -1,
+   0
+  ],
+  "levels": {
+   "S0005-LTE-1:ho_sr": {
+    "before": 0.042,
+    "after": -0.001,
+    "jump": -0.043,
+    "jse": 0.007
+   },
+   "S0005-LTE-1:drop_rate": {
+    "before": 0.016,
+    "after": -0.001,
+    "jump": -0.017,
+    "jse": 0.004
+   },
+   "S0005-LTE-1:ho_att_per_sess": {
+    "before": 1.736,
+    "after": 0.022,
+    "jump": -1.714,
+    "jse": 0.087
+   }
+  },
+  "strict": true,
+  "loose": true
+ }
+]

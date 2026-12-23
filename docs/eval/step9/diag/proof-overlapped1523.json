@@ -1,0 +1,154 @@
+[
+ {
+  "case": "C001",
+  "now": "2026-12-03 12:00:00+00:00",
+  "acted": "2026-12-03 06:00:00+00:00",
+  "recs": [
+   [
+    "S0067-NR-1",
+    "e_tilt_deg",
+    4.0,
+    9.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0067-NR-1:drop_rate",
+   "S0055-NR-3:cqi",
+   "S0055-NR-1:cqi"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": -4.7,
+  "eased": 1.05,
+  "se": 0.086,
+  "cuts": [
+   -24,
+   -1
+  ],
+  "levels": {
+   "S0067-NR-1:drop_rate": {
+    "before": 0.01,
+    "after": 0.002,
+    "jump": -0.008,
+    "jse": 0.002
+   },
+   "S0055-NR-3:cqi": {
+    "before": 0.74,
+    "after": -0.06,
+    "jump": -0.8,
+    "jse": 0.094
+   },
+   "S0055-NR-1:cqi": {
+    "before": 0.727,
+    "after": -0.061,
+    "jump": -0.788,
+    "jse": 0.095
+   }
+  },
+  "strict": false,
+  "loose": false
+ },
+ {
+  "case": "C024",
+  "now": "2026-12-06 06:00:00+00:00",
+  "acted": "2026-12-06 00:00:00+00:00",
+  "recs": [
+   [
+    "S0064-NR-1",
+    "e_tilt_deg",
+    5.0,
+    9.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0064-NR-1:drop_rate",
+   "S0108-NR-2:cqi",
+   "S0132-NR-2:cqi",
+   "S0103-NR-2:cqi",
+   "S0108-NR-3:cqi",
+   "S0108-NR-1:cqi",
+   "S0132-NR-3:cqi",
+   "S0103-NR-3:cqi",
+   "S0172-NR-2:cqi"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": -9.7,
+  "eased": 0.01,
+  "se": 0.008,
+  "cuts": [
+   -46,
+   -11
+  ],
+  "levels": {
+   "S0064-NR-1:drop_rate": {
+    "before": 0.024,
+    "after": 0.031,
+    "jump": 0.007,
+    "jse": 0.006
+   },
+   "S0108-NR-2:cqi": {
+    "before": 6.141,
+    "after": 6.428,
+    "jump": 0.287,
+    "jse": 0.133
+   },
+   "S0132-NR-2:cqi": {
+    "before": 4.306,
+    "after": 4.316,
+    "jump": 0.01,
+    "jse": 0.118
+   },
+   "S0103-NR-2:cqi": {
+    "before": 6.887,
+    "after": 6.8,
+    "jump": -0.087,
+    "jse": 0.113
+   },
+   "S0108-NR-3:cqi": {
+    "before": 6.544,
+    "after": 6.302,
+    "jump": -0.243,
+    "jse": 0.118
+   },
+   "S0108-NR-1:cqi": {
+    "before": 6.326,
+    "after": 6.251,
+    "jump": -0.075,
+    "jse": 0.125
+   },
+   "S0132-NR-3:cqi": {
+    "before": 4.413,
+    "after": 4.39,
+    "jump": -0.023,
+    "jse": 0.117
+   },
+   "S0103-NR-3:cqi": {
+    "before": 6.841,
+    "after": 6.745,
+    "jump": -0.095,
+    "jse": 0.131
+   },
+   "S0172-NR-2:cqi": {
+    "before": 1.31,
+    "after": 1.397,
+    "jump": 0.087,
+    "jse": 0.115
+   }
+  },
+  "strict": false,
+  "loose": false
+ }
+]

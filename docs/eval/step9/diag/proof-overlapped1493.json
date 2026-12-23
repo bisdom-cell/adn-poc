@@ -1,0 +1,150 @@
+[
+ {
+  "case": "C005",
+  "now": "2026-12-03 18:00:00+00:00",
+  "acted": "2026-12-03 12:00:00+00:00",
+  "recs": [
+   [
+    "S0112-NR-1",
+    "e_tilt_deg",
+    2.0,
+    8.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0112-NR-1:drop_rate",
+   "S0080-NR-2:cqi",
+   "S0090-NR-1:cqi",
+   "S0080-NR-3:cqi",
+   "S0090-NR-2:cqi",
+   "S0080-NR-1:cqi",
+   "S0090-NR-3:cqi",
+   "S0109-NR-3:cqi"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": 40.4,
+  "eased": 0.11,
+  "se": 0.017,
+  "cuts": [
+   -18,
+   -7,
+   0,
+   9,
+   17
+  ],
+  "levels": {
+   "S0112-NR-1:drop_rate": {
+    "before": 0.059,
+    "after": 0.045,
+    "jump": -0.014,
+    "jse": 0.006
+   },
+   "S0080-NR-2:cqi": {
+    "before": 4.52,
+    "after": 4.244,
+    "jump": -0.276,
+    "jse": 0.178
+   },
+   "S0090-NR-1:cqi": {
+    "before": 1.79,
+    "after": 0.942,
+    "jump": -0.848,
+    "jse": 0.18
+   },
+   "S0080-NR-3:cqi": {
+    "before": 4.598,
+    "after": 4.494,
+    "jump": -0.104,
+    "jse": 0.145
+   },
+   "S0090-NR-2:cqi": {
+    "before": 1.978,
+    "after": 0.478,
+    "jump": -1.5,
+    "jse": 0.161
+   },
+   "S0080-NR-1:cqi": {
+    "before": 4.476,
+    "after": 4.332,
+    "jump": -0.145,
+    "jse": 0.173
+   },
+   "S0090-NR-3:cqi": {
+    "before": 1.78,
+    "after": 0.519,
+    "jump": -1.261,
+    "jse": 0.176
+   },
+   "S0109-NR-3:cqi": {
+    "before": 4.478,
+    "after": 4.219,
+    "jump": -0.259,
+    "jse": 0.163
+   }
+  },
+  "strict": false,
+  "loose": false
+ },
+ {
+  "case": "C042",
+  "now": "2026-12-07 18:00:00+00:00",
+  "acted": "2026-12-07 12:00:00+00:00",
+  "recs": [
+   [
+    "S0053-NR-2",
+    "a3_offset_db",
+    8.0,
+    3.0
+   ]
+  ],
+  "result": "log",
+  "series": [
+   "S0053-NR-2:ho_sr",
+   "S0053-NR-2:drop_rate",
+   "S0053-NR-2:ho_att_per_sess"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": 9.1,
+  "eased": 1.0,
+  "se": 0.083,
+  "cuts": [
+   -10,
+   0
+  ],
+  "levels": {
+   "S0053-NR-2:ho_sr": {
+    "before": 0.055,
+    "after": -0.007,
+    "jump": -0.062,
+    "jse": 0.007
+   },
+   "S0053-NR-2:drop_rate": {
+    "before": 0.022,
+    "after": 0.002,
+    "jump": -0.019,
+    "jse": 0.003
+   },
+   "S0053-NR-2:ho_att_per_sess": {
+    "before": -0.062,
+    "after": -0.028,
+    "jump": 0.033,
+    "jse": 0.047
+   }
+  },
+  "strict": true,
+  "loose": true
+ }
+]

@@ -1,0 +1,105 @@
+[
+ {
+  "case": "C002",
+  "now": "2026-12-03 12:00:00+00:00",
+  "acted": "2026-12-03 06:00:00+00:00",
+  "recs": [
+   [
+    "S0081-NR-1",
+    "neighbor_add",
+    null,
+    "S0098-NR-3"
+   ],
+   [
+    "S0081-NR-1",
+    "neighbor_add",
+    null,
+    "S0093-NR-3"
+   ],
+   [
+    "S0081-NR-1",
+    "neighbor_add",
+    null,
+    "S0098-NR-1"
+   ]
+  ],
+  "result": "log",
+  "series": [
+   "S0081-NR-1:ho_att_per_sess",
+   "S0081-NR-1:drop_rate"
+  ],
+  "skipped": [],
+  "logged": [
+   true,
+   true,
+   true
+  ],
+  "normal": [
+   true,
+   true,
+   true
+  ],
+  "gain": 13.0,
+  "eased": 0.4,
+  "se": 0.084,
+  "cuts": [
+   -24,
+   -7,
+   0
+  ],
+  "levels": {
+   "S0081-NR-1:ho_att_per_sess": {
+    "before": 0.403,
+    "after": -0.01,
+    "jump": -0.413,
+    "jse": 0.058
+   },
+   "S0081-NR-1:drop_rate": {
+    "before": 0.088,
+    "after": 0.081,
+    "jump": -0.007,
+    "jse": 0.009
+   }
+  },
+  "strict": false,
+  "loose": true
+ },
+ {
+  "case": "C013",
+  "now": "2026-12-05 12:00:00+00:00",
+  "acted": "2026-12-05 06:00:00+00:00",
+  "recs": [
+   [
+    "S0085-UMTS-3",
+    "e_tilt_deg",
+    0.0,
+    4.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0085-UMTS-3:drop_rate"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": -13.7,
+  "eased": 0.0,
+  "se": null,
+  "cuts": [],
+  "levels": {
+   "S0085-UMTS-3:drop_rate": {
+    "before": -0.002,
+    "after": -0.003,
+    "jump": -0.001,
+    "jse": 0.003
+   }
+  },
+  "strict": false,
+  "loose": false
+ }
+]

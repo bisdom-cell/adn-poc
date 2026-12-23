@@ -1,0 +1,93 @@
+[
+ {
+  "case": "C023",
+  "now": "2026-12-06 00:00:00+00:00",
+  "acted": "2026-12-05 18:00:00+00:00",
+  "recs": [
+   [
+    "S0141-NR-1",
+    "e_tilt_deg",
+    3.0,
+    8.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0141-NR-1:drop_rate",
+   "S0161-NR-3:cqi",
+   "S0161-NR-2:cqi",
+   "S0116-NR-1:cqi",
+   "S0161-NR-1:cqi",
+   "S0116-NR-2:cqi",
+   "S0050-NR-1:cqi"
+  ],
+  "skipped": [],
+  "logged": [
+   false
+  ],
+  "normal": [
+   true
+  ],
+  "gain": -15.4,
+  "eased": 0.0,
+  "se": 0.016,
+  "cuts": [
+   -26,
+   -8,
+   -2
+  ],
+  "levels": {
+   "S0141-NR-1:drop_rate": {
+    "before": 0.065,
+    "after": 0.061,
+    "jump": -0.004,
+    "jse": 0.019
+   },
+   "S0161-NR-3:cqi": {
+    "before": 5.751,
+    "after": 5.94,
+    "jump": 0.189,
+    "jse": 0.194
+   },
+   "S0161-NR-2:cqi": {
+    "before": 5.836,
+    "after": 5.935,
+    "jump": 0.1,
+    "jse": 0.2
+   },
+   "S0116-NR-1:cqi": {
+    "before": 4.376,
+    "after": 4.378,
+    "jump": 0.002,
+    "jse": 0.2
+   },
+   "S0161-NR-1:cqi": {
+    "before": 5.908,
+    "after": 5.892,
+    "jump": -0.016,
+    "jse": 0.193
+   },
+   "S0116-NR-2:cqi": {
+    "before": 4.596,
+    "after": 4.385,
+    "jump": -0.211,
+    "jse": 0.204
+   },
+   "S0050-NR-1:cqi": {
+    "before": 3.309,
+    "after": 3.008,
+    "jump": -0.301,
+    "jse": 0.207
+   }
+  },
+  "strict": false,
+  "loose": false
+ },
+ {
+  "case": "C035",
+  "now": "2026-12-07 12:00:00+00:00",
+  "acted": "2026-12-07 06:00:00+00:00",
+  "recs": [],
+  "result": null
+ }
+]
