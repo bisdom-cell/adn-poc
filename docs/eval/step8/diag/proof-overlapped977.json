@@ -1,0 +1,120 @@
+[
+ {
+  "case": "C008",
+  "now": "2026-12-04 12:00:00+00:00",
+  "acted": "2026-12-04 06:00:00+00:00",
+  "recs": [
+   [
+    "S0033-NR-2",
+    "tx_power_dbm",
+    43.0,
+    49.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0033-NR-2:rrc_sr",
+   "S0033-NR-2:cqi",
+   "S0033-NR-2:drop_rate",
+   "S0033-NR-2:users"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": 110.4,
+  "eased": -1.02,
+  "se": 0.047,
+  "cuts": [
+   -16,
+   0
+  ],
+  "levels": {
+   "S0033-NR-2:rrc_sr": {
+    "before": 0.092,
+    "after": 0.079,
+    "jump": -0.014,
+    "jse": 0.006
+   },
+   "S0033-NR-2:cqi": {
+    "before": 1.572,
+    "after": 5.324,
+    "jump": 3.753,
+    "jse": 0.111
+   },
+   "S0033-NR-2:drop_rate": {
+    "before": 0.019,
+    "after": 0.095,
+    "jump": 0.076,
+    "jse": 0.006
+   },
+   "S0033-NR-2:users": {
+    "before": 0.26,
+    "after": 0.029,
+    "jump": -0.231,
+    "jse": 0.044
+   }
+  },
+  "strict": false,
+  "loose": false
+ },
+ {
+  "case": "C039",
+  "now": "2026-12-07 06:00:00+00:00",
+  "acted": "2026-12-07 00:00:00+00:00",
+  "recs": [
+   [
+    "S0082-NR-1",
+    "a3_offset_db",
+    8.0,
+    3.0
+   ]
+  ],
+  "result": "log",
+  "series": [
+   "S0082-NR-1:ho_sr",
+   "S0082-NR-1:drop_rate",
+   "S0082-NR-1:ho_att_per_sess"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": 16.3,
+  "eased": 0.95,
+  "se": 0.143,
+  "cuts": [
+   -4,
+   -3,
+   0
+  ],
+  "levels": {
+   "S0082-NR-1:ho_sr": {
+    "before": 0.059,
+    "after": 0.006,
+    "jump": -0.054,
+    "jse": 0.013
+   },
+   "S0082-NR-1:drop_rate": {
+    "before": 0.024,
+    "after": 0.0,
+    "jump": -0.024,
+    "jse": 0.005
+   },
+   "S0082-NR-1:ho_att_per_sess": {
+    "before": 0.084,
+    "after": 0.019,
+    "jump": -0.065,
+    "jse": 0.104
+   }
+  },
+  "strict": true,
+  "loose": true
+ }
+]

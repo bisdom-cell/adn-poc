@@ -1,0 +1,60 @@
+{
+ "test": {
+  "rec": "{'change_id': 'CHG000279', 'time_utc': '2026-12-06T18:00:00+00:00', 'cell_id': 'S0075-NR-2', 'param': 'tx_power_dbm', 'old': 43.0, 'new': 49.0, 'operator': 'adn-agent', 'reason': 'post-hoc reconstruction'}",
+  "series": [
+   "S0075-NR-2:rrc_sr",
+   "S0075-NR-2:cqi",
+   "S0075-NR-2:drop_rate",
+   "S0075-NR-2:users"
+  ],
+  "logged": true,
+  "normal": true,
+  "gain": 35.3,
+  "eased": 0.247,
+  "se": 0.012,
+  "levels": {
+   "S0075-NR-2:rrc_sr": {
+    "before": 0.1671,
+    "after": 0.0618,
+    "jump": -0.1052,
+    "jse": 0.0115
+   },
+   "S0075-NR-2:cqi": {
+    "before": 8.1744,
+    "after": 6.4028,
+    "jump": -1.7717,
+    "jse": 0.1005
+   },
+   "S0075-NR-2:drop_rate": {
+    "before": 0.1806,
+    "after": 0.0646,
+    "jump": -0.1161,
+    "jse": 0.013
+   },
+   "S0075-NR-2:users": {
+    "before": 0.2832,
+    "after": -0.0367,
+    "jump": -0.3199,
+    "jse": 0.0409
+   }
+  },
+  "strict": false,
+  "loose": false
+ },
+ "changes_on_cell": [
+  [
+   "2026-12-06T12:15",
+   "tx_power_dbm",
+   49.0,
+   43.0,
+   "batch_script"
+  ],
+  [
+   "2026-12-06T18:00",
+   "tx_power_dbm",
+   43.0,
+   49.0,
+   "adn-agent"
+  ]
+ ]
+}

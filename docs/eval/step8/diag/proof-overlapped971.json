@@ -1,0 +1,58 @@
+[
+ {
+  "case": "C009",
+  "now": "2026-12-05 00:00:00+00:00",
+  "acted": "2026-12-04 18:00:00+00:00",
+  "recs": [
+   [
+    "S0097-NR-3",
+    "a3_offset_db",
+    8.0,
+    3.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0097-NR-3:ho_sr",
+   "S0097-NR-3:drop_rate",
+   "S0097-NR-3:ho_att_per_sess"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": -4.3,
+  "eased": -0.7,
+  "se": 0.234,
+  "cuts": [
+   -23,
+   8,
+   9
+  ],
+  "levels": {
+   "S0097-NR-3:ho_sr": {
+    "before": 0.039,
+    "after": 0.019,
+    "jump": -0.02,
+    "jse": 0.014
+   },
+   "S0097-NR-3:drop_rate": {
+    "before": 0.019,
+    "after": 0.051,
+    "jump": 0.031,
+    "jse": 0.006
+   },
+   "S0097-NR-3:ho_att_per_sess": {
+    "before": 0.01,
+    "after": 0.147,
+    "jump": 0.138,
+    "jse": 0.066
+   }
+  },
+  "strict": false,
+  "loose": false
+ }
+]

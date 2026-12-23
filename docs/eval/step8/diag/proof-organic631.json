@@ -1,0 +1,65 @@
+[
+ {
+  "case": "C013",
+  "now": "2026-12-05 18:00:00+00:00",
+  "acted": "2026-12-05 12:00:00+00:00",
+  "recs": [
+   [
+    "S0005-LTE-1",
+    "tx_power_dbm",
+    38.0,
+    46.0
+   ]
+  ],
+  "result": "log",
+  "series": [
+   "S0005-LTE-1:rrc_sr",
+   "S0005-LTE-1:cqi",
+   "S0005-LTE-1:drop_rate",
+   "S0005-LTE-1:users"
+  ],
+  "skipped": [],
+  "logged": [
+   true
+  ],
+  "normal": [
+   true
+  ],
+  "gain": 158.5,
+  "eased": 0.97,
+  "se": 0.03,
+  "cuts": [
+   -13,
+   -7,
+   0
+  ],
+  "levels": {
+   "S0005-LTE-1:rrc_sr": {
+    "before": 0.107,
+    "after": -0.002,
+    "jump": -0.109,
+    "jse": 0.004
+   },
+   "S0005-LTE-1:cqi": {
+    "before": 2.352,
+    "after": 0.26,
+    "jump": -2.092,
+    "jse": 0.138
+   },
+   "S0005-LTE-1:drop_rate": {
+    "before": 0.031,
+    "after": 0.001,
+    "jump": -0.03,
+    "jse": 0.003
+   },
+   "S0005-LTE-1:users": {
+    "before": 0.315,
+    "after": 0.132,
+    "jump": -0.183,
+    "jse": 0.066
+   }
+  },
+  "strict": true,
+  "loose": true
+ }
+]

@@ -1,0 +1,103 @@
+[
+ {
+  "case": "C001",
+  "now": "2026-12-03 12:00:00+00:00",
+  "acted": "2026-12-03 06:00:00+00:00",
+  "recs": [
+   [
+    "S0145-NR-2",
+    "a3_offset_db",
+    -1.0,
+    3.0
+   ],
+   [
+    "S0145-NR-2",
+    "hysteresis_db",
+    0.0,
+    1.0
+   ]
+  ],
+  "result": null,
+  "series": [],
+  "skipped": [
+   [
+    "S0145-NR-2",
+    "S0145-NR-2 自己的 hysteresis_db 也被修改（1.0 改为 0.0）"
+   ],
+   [
+    "S0145-NR-2",
+    "S0145-NR-2 自己的 hysteresis_db 也被修改（1.0 改为 0.0）"
+   ]
+  ],
+  "logged": [
+   true,
+   true
+  ],
+  "normal": [
+   true,
+   true
+  ]
+ },
+ {
+  "case": "C031",
+  "now": "2026-12-07 06:00:00+00:00",
+  "acted": "2026-12-07 00:00:00+00:00",
+  "recs": [
+   [
+    "S0094-LTE-2",
+    "e_tilt_deg",
+    3.0,
+    6.0
+   ]
+  ],
+  "result": null,
+  "series": [
+   "S0094-LTE-2:drop_rate",
+   "S0073-LTE-3:cqi",
+   "S0073-LTE-1:cqi",
+   "S0073-LTE-2:cqi"
+  ],
+  "skipped": [],
+  "logged": [
+   false
+  ],
+  "normal": [
+   true
+  ],
+  "gain": -3.8,
+  "eased": 0.75,
+  "se": 0.177,
+  "cuts": [
+   -25,
+   -17
+  ],
+  "levels": {
+   "S0094-LTE-2:drop_rate": {
+    "before": 0.004,
+    "after": -0.001,
+    "jump": -0.006,
+    "jse": 0.003
+   },
+   "S0073-LTE-3:cqi": {
+    "before": 0.364,
+    "after": 0.107,
+    "jump": -0.257,
+    "jse": 0.13
+   },
+   "S0073-LTE-1:cqi": {
+    "before": 0.579,
+    "after": 0.159,
+    "jump": -0.42,
+    "jse": 0.131
+   },
+   "S0073-LTE-2:cqi": {
+    "before": 0.225,
+    "after": 0.059,
+    "jump": -0.166,
+    "jse": 0.134
+   }
+  },
+  "strict": false,
+  "loose": false
+ }
+]
