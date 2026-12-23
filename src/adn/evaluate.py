@@ -652,7 +652,9 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             outcome=c.outcome, fault_id=hit["fault_id"] if hit else None, other_faults=other,
             # 第 8 步：动作目标自己没有恢复时，凭什么认为改对了；立案前就异常、正好从下发那一刻又变差的小区
             **({"proof": att["proof"]["how"]} if att.get("proof") else {}),
-            **({"hidden": att["hidden"]} if att.get("hidden") else {})))
+            **({"hidden": att["hidden"]} if att.get("hidden") else {}),
+            # 第 9 步：归因不成立、但剩下说不清来历的异常都很轻微（第 8 步在这种情况下先保留，依据里是 minor）
+            **({"mild_leftovers": att["mild_leftovers"]} if att.get("mild_leftovers") else {})))
     # 第 7 步：因为周边异常而回滚的，都当作一次试验
     trials = []
     for c in loop.cases:
@@ -663,7 +665,8 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
                                result=t["result"], reapplied=t.get("reapplied"), outcome=c.outcome,
                                diagnosis=c.diagnosis.root_cause_type, cell=c.diagnosis.root_cause_cell,
                                fault_id=hit["fault_id"] if hit else None,
-                               **({"forgiven": True} if t.get("forgiven") else {})))
+                               **({"forgiven": True} if t.get("forgiven") else {}),
+                               **({"flat": t["flat"]} if t.get("flat") else {})))
     # 第 8 步：参数按规划就偏离典型值的小区（Variant.planned_offsets）。它们没有问题，“改回典型值”是改错了
     planned = []
     for cid, cell in sim.topo.cells.items():
@@ -755,6 +758,12 @@ def loop_scorecard(env: NetworkEnv, loop, watch: FaultWatch, ops=None) -> dict:
             planned_rewritten=sum(p["rewritten"] for p in planned), planned_left=sum(p["left"] for p in planned),
             planned_logged=sum(p["logged"] for p in planned), planned_logged_rewritten=sum(p["logged"] and p["rewritten"] for p in planned),
             planned_logged_left=sum(p["logged"] and p["left"] for p in planned))
+        # 第 9 步：三处改动各起了几次作用。第 8 步的流程里前两项是它当时的做法出现了几次，可以直接对比
+        spared = [c for c in loop.cases if getattr(c, "spared", None)]
+        summary.update(
+            own_corrections=len(spared), own_corrections_kept=sum(c.outcome == "corrected" for c in spared),
+            mild_leftovers=sum("minor" in a["basis"] or bool(a.get("mild_leftovers")) for a in attributions),
+            trials_exonerated_flat=sum(t["result"] == "exonerated" and bool(t.get("flat")) for t in trials))
     return dict(summary=summary, faults=rows, benign_change_reverts=reverts, stray_writes=stray,
                 fixed_under_other_name=other_name, attributions=attributions, trials=trials,
                 **({"planned_offsets": planned} if planned else {}))
@@ -829,6 +838,14 @@ def loop_report_md(card: dict, loop, title: str = "L4 闭环评测") -> str:
                      f"发现立案前就异常的小区从下发那一刻又变差 {s['hidden_worse']} 次；"
                      f"试验证明没有必要、不计入熔断的回滚 {s['forgiven']} 次；重新下发并验证通过之后继续跟着看 {s['watched_again']} 次，"
                      f"其中又变差、直接撤掉 {s['final_rollbacks']} 次")
+    if s.get("flow", {}).get("keep_proven_fix") and "own_correction" in s["flow"]:
+        on = s["flow"]["own_correction"], s["flow"]["strict_leftovers"], s["flow"]["flat_is_unrelated"]
+        lines.append("第 9 步改的三处："
+                     + (f"本次下发纠正的改动离下发不到半小时、核对证据时没有当成别人的干扰 {s['own_corrections']} 次"
+                        f"（其中据此保留了修复 {s['own_corrections_kept']} 次）" if on[0] else "本次下发纠正的改动仍然算作别人的干扰（开关关着）")
+                     + f"；归因不成立、但剩下的异常都很轻微 {s['mild_leftovers']} 次（{'按原来的规则处理' if on[1] else '先保留、跟着看'}）"
+                     + (f"；回滚之后看不到周边有好转、按与下发无关重新下发 {s['trials_exonerated_flat']} 次" if on[2]
+                        else "；回滚之后看不到好转的仍算没有结论（开关关着）"))
     if s.get("planned_offsets"):
         lines.append(f"参数按规划就偏离典型值的小区 {s['planned_offsets']} 个：被“改回典型值”的 {s['planned_rewritten']} 个，"
                      f"评测结束时还没有改回规划值的 {s['planned_left']} 个。其中最近才按规划调整、日志里有记录的 "
@@ -966,7 +983,7 @@ def matrix_md(runs: list[dict], title: str = "RCA 评测矩阵") -> str:
 
 # ---------------------------------------------------------------- 多次闭环运行的汇总（第 6 步起）
 ARM_NAMES = {"step4": "第 4 步的流程", "step5": "第 5 步的流程", "step6": "第 6 步的流程", "step7": "第 7 步的流程",
-             "step8": "第 8 步"}
+             "step8": "第 8 步的流程", "step9": "第 9 步"}
 
 
 def _kept_why(e: dict) -> str:
@@ -1032,7 +1049,8 @@ def _loops_tally(cards: list[dict]) -> dict:
         minor_watched=total("minor_watched"),
         **{k: total(k) for k in ("corrected", "corrected_on_real_fault", "corrected_by_log", "corrected_by_relief", "hidden_worse",
                                  "forgiven", "final_rollbacks", "stray_left", "planned_offsets", "planned_rewritten", "planned_left",
-                                 "planned_logged", "planned_logged_rewritten", "planned_logged_left")})
+                                 "planned_logged", "planned_logged_rewritten", "planned_logged_left",
+                                 "own_corrections", "own_corrections_kept", "mild_leftovers", "trials_exonerated_flat")})
 
 
 def stress_text(st: dict) -> str:
@@ -1086,7 +1104,7 @@ def loops_summary_md(runs: list[dict], title: str = "闭环评测汇总") -> str
         ("全部故障：评测结束时还没恢复", lambda t: t["unresolved"]),
         ("应自动修复的故障：已恢复的平均用时（小时）", lambda t: t["mttr_auto"]),
         ("误操作（对没有故障的小区下发，且没有被验证为有益）", lambda t: t["stray"]),
-        *([("　其中评测结束时仍在生效的", lambda t: t["stray_left"])] if "step8" in arms else []),
+        *([("　其中评测结束时仍在生效的", lambda t: t["stray_left"])] if {"step8", "step9"} & set(arms) else []),
         ("工单总数", lambda t: t["tickets"]),
         ("　其中转人工", lambda t: t["to_human"]),
         ("　被专业团队退回过的", lambda t: t["returned"]),
@@ -1102,6 +1120,12 @@ def loops_summary_md(runs: list[dict], title: str = "闭环评测汇总") -> str
             ("　其中修的确实是注入的故障", lambda t: pct(t["corrected_on_real_fault"], t["corrected"])),
             ("　依据是日志里有据可查的误改，下发那一刻也看得见好转", lambda t: t["corrected_by_log"]),
             ("　没有日志，依据是下发那一刻看得见的好转", lambda t: t["corrected_by_relief"]),
+        ]
+    if "step9" in arms:
+        rows += [
+            ("本次下发纠正的改动离下发不到半小时：核对证据时不再当成别人的干扰", lambda t: t["own_corrections"]),
+            ("　据此保留了修复", lambda t: t["own_corrections_kept"]),
+            ("归因不成立、但剩下说不清来历的异常都很轻微（第 8 步先保留，第 9 步按原来的规则处理）", lambda t: t["mild_leftovers"]),
         ]
     if any(t["planned_offsets"] for t in tally.values()):
         rows += [("参数按规划就偏离典型值的小区", lambda t: t["planned_offsets"]),
@@ -1143,6 +1167,7 @@ def loops_summary_md(runs: list[dict], title: str = "闭环评测汇总") -> str
             ("因为周边异常而回滚、当作试验的", lambda t: t["trials"]),
             ("　周边随着回滚好转，坐实是副作用", lambda t: t["trials_confirmed"]),
             ("　周边没有好转", lambda t: t["trials_exonerated"]),
+            *([("　　其中只排除得了“好了一半以上”、看不到好转的", lambda t: t["trials_exonerated_flat"])] if "step9" in arms else []),
             ("　分不清是回滚还是别的处置起了作用", lambda t: t["trials_confounded"]),
             ("　看不出来、作废或者还没有结论", lambda t: t["trials_other"]),
             ("　结论（坐实或者无关）和真值不一致的", lambda t: t["trials_wrong"]),

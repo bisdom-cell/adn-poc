@@ -234,7 +234,7 @@ class ActionStress:
         # 回滚试验的结论对照真值：这个案的下发到底有没有带来副作用。只有两种结论算数：坐实是副作用、与动作无关
         real_side = {i for ev in self.events if ev["kind"] == "side_effect" for i in ev["change_ids"]}
         trials = [dict(case_id=c.case_id, source=c.trial["source"], result=c.trial["result"], reapplied=c.trial.get("reapplied"),
-                       side_effect=bool(real_side & set(c.trial["change_ids"])))
+                       side_effect=bool(real_side & set(c.trial["change_ids"])), **({"flat": True} if c.trial.get("flat") else {}))
                   for c in loop.cases if getattr(c, "trial", None)]
         mean = lambda xs: round(sum(xs) / len(xs), 1) if xs else None  # noqa: E731
         summary = dict(

@@ -257,15 +257,15 @@ def test_a_forgiven_rollback_no_longer_counts_towards_the_breaker():
 
 def test_presets_and_compat_switches():
     new = {"keep_proven_fix", "check_preexisting", "watch_reapplied", "forgive_exonerated", "keep_by_cause", "finer_evidence"}
-    s8, s7, s6 = FlowPolicy().to_dict(), FlowPolicy.step7().to_dict(), FlowPolicy.step6().to_dict()
+    s8, s7, s6 = FlowPolicy.step8().to_dict(), FlowPolicy.step7().to_dict(), FlowPolicy.step6().to_dict()
     assert {k for k in s8 if s8[k] != s7[k]} == new and all(s8[k] and not s7[k] for k in new)
     assert {k for k in s7 if s7[k] != s6[k]} == {"onset_check", "probation_by_cell", "trial_rollback"}
     # 第 8 步的开关建立在第 6、7 步之上：下面的关掉了，上面的不起作用
-    assert all(FlowPolicy().on8(k) for k in new)
+    assert all(FlowPolicy.step8().on8(k) for k in new)
     assert not any(FlowPolicy(trial_rollback=False).on8(k) or FlowPolicy(onset_check=False).on8(k) for k in new)
-    ns = argparse.Namespace(compat=None, autonomy="auto", min_confidence=0.7, standing_alarm_days=None, diagnoser="rules",
+    ns = argparse.Namespace(compat="step8", autonomy="auto", min_confidence=0.7, standing_alarm_days=None, diagnoser="rules",
                             planner="template", mode="guided")
-    assert agent_cli._components(ns)[3] == FlowPolicy() and agent_cli.LATEST == "step8"
+    assert agent_cli._components(ns)[3] == FlowPolicy.step8()       # 缺省行为是哪一步，见 test_step9
     ns.compat = "step7"
     assert agent_cli._components(ns)[3] == FlowPolicy.step7()
 

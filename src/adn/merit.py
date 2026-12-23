@@ -96,6 +96,26 @@ def logged_mistake(env: NetworkEnv, rec: dict, protected: tuple[str, ...] = (), 
     return f"{cell} 的 {param} 在 {when(last)} 被改成 {last['new']}（{wrong}），现在改成了 {rec['new']}"
 
 
+def corrects(rec: dict, earlier: dict) -> bool:
+    """第 9 步：rec 这条下发是不是把 earlier 那一次变更改了回去。同一个小区，earlier 在前，rec 接着它留下的值改，改回到
+    它之前的水平（差不到 PARAM_DEVIATION）；或者它删掉的邻区被加了回来；或者它改出来的 PCI 又被改掉了。
+
+    和 logged_mistake 认误改的口径一致，但不管 earlier 是谁做的、典型值是多少：这里只回答“这两条是不是一改一还”。
+    """
+    if rec["cell_id"] != earlier["cell_id"] or earlier.get("change_id") == rec.get("change_id") or earlier["time_utc"] > rec["time_utc"]:
+        return False
+    if rec["param"] == "neighbor_add":
+        return earlier["param"] == "neighbor_remove" and earlier.get("old") == rec.get("new")
+    if rec["param"] != earlier["param"] or earlier.get("new") != rec.get("old"):
+        return False
+    if rec["param"] == "pci":
+        return True
+    was, now, tol = _number(earlier.get("old")), _number(rec.get("new")), PARAM_DEVIATION.get(rec["param"])
+    if was is None or now is None or tol is None:
+        return earlier.get("old") == rec.get("new")
+    return abs(was - now) < tol
+
+
 def relief_series(env: NetworkEnv, recs: list[dict], at: pd.Timestamp, skip: Callable[[str], bool] = lambda c: False) -> list[tuple[str, str, int]]:
     """按下发的内容，定好该看哪几条曲线：[(小区, 指标, 往哪个方向算变差)]。
 

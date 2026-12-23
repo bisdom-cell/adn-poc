@@ -33,6 +33,11 @@
 - 立案前就异常、本来不算新增的周边小区，如果正好从下发那一刻又变差了，照样算副作用。
 - 负载均衡之后，周边的异常也先归因，不再单靠分数决定保留还是回滚。
 - 回滚时好转过、分不清是谁的作用而重新下发的，验证通过之后继续跟着看，再变差就撤掉；试验证明与下发无关的回滚不计入熔断。
+
+第 9 步改掉第 8 步的评测在自己身上查出来的三处问题（开关见 flow.FlowPolicy，全部关掉后与第 8 步逐条一致）：
+- “同一时刻这个小区自己的参数也被别人改过”不再把本次下发要纠正的那次改动算进去（_touched）。
+- 归因不成立、但剩下的异常都很轻微时，不再先保留、跟着看（_attribute）：照第 7 步的做法回滚，由回滚试验来回答。
+- 回滚试验：回滚之后看不到周边有好转的，也按与本次下发无关处理，把修复重新下发（_check_trials）。
 """
 from __future__ import annotations
 
@@ -115,6 +120,8 @@ class Case:
     own_ok: bool = False                                 # 最近一次验证时，动作目标自己的指标是不是恢复了
     undone: set[str] = field(default_factory=set)        # 已经回滚掉的变更
     suspects: dict[str, dict] = field(default_factory=dict)  # 找不到“与本次动作无关”依据的小区 -> 当时异常的指标
+    # ---- 第 9 步新增
+    spared: set[str] = field(default_factory=set)        # 本案的下发纠正的那次改动：离下发不到半小时，核对证据时没有当成别人的干扰
 
     def log(self, now: pd.Timestamp, event: str, detail: str = ""):
         self.events.append(dict(time_utc=now.isoformat(), event=event, detail=detail))
@@ -132,7 +139,8 @@ class Case:
             **({"previous_diagnoses": self.previous} if self.previous else {}),
             **({"attribution": self.attribution} if self.attribution else {}),
             **({"spawned_from": self.spawned_from} if self.spawned_from else {}),
-            **({"trial": self.trial} if self.trial else {}))
+            **({"trial": self.trial} if self.trial else {}),
+            **({"spared": sorted(self.spared)} if self.spared else {}))
 
 
 class ClosedLoop:
@@ -944,6 +952,7 @@ class ClosedLoop:
           另有原因，修复保留。
         - 负载均衡，或者整体“部分改善”（verdict 是 _assess 的结论）：动作目标自己不归因，周边的异常照样归因。
         - 剩下说不清来历的异常都很轻微时，和验证通过之后出现轻微异常一样处理：先保留，进观察期（how="minor"）。
+          第 9 步拿掉了这一条（flow.strict_leftovers）：归因不成立就交回原来的规则。
         hidden 是立案前就异常、下发之后又变差的周边小区（_hidden_worse），也要归因。
         “正好从下发那一刻变差”是直接证据，但同一时刻这个小区自己的参数也被改过的（例如别的案正好在这时回滚了它），不能
         单凭时间算在本次动作头上：照常找别的解释。
@@ -1088,11 +1097,17 @@ class ClosedLoop:
                         else:
                             failed.append(f"{cell}：{why}")
                     queued.append((inc, ev, diag, trace))
+        mild_left: list[str] = []
         if failed and by_cause and (own_ok or proof):
             vague = {c: all_hits[c] for c in set(others) - {c for b in basis for c in b["cells"]}}
             if self._severity(vague) < MILD_SCORE and not any(onsets.get(c, {}).get("when") == "at" or c in again for c in vague):
-                basis += [dict(cells=[c], how="minor", detail=f"{c} 只有轻微的异常，先保留变更、跟着看") for c in sorted(vague)]
-                failed = []
+                if self.flow.on9("strict_leftovers"):
+                    # 第 8 步在这里先保留、跟着看。评测里这条子规则用了 5 次，5 次都是真的副作用，每次多留 6 小时：
+                    # 第 9 步拿掉了，只记一笔，交回原来的规则
+                    mild_left = sorted(vague)
+                else:
+                    basis += [dict(cells=[c], how="minor", detail=f"{c} 只有轻微的异常，先保留变更、跟着看") for c in sorted(vague)]
+                    failed = []
         head = (f"动作目标（{'、'.join(sorted(targets))}）的指标已恢复。目标之外" if own_ok
                 else f"本案的症状没有恢复，但这次下发改的是真实的错误：{proof['text']}。还" if proof
                 else f"已开启负载均衡，{'、'.join(sorted(targets))} 的拥塞还没有完全消除。目标之外" if load
@@ -1110,6 +1125,8 @@ class ClosedLoop:
             out.update(own_ok=False, **({"proof": proof} if proof else {}))
         if hidden:
             out["hidden"] = sorted(hidden)
+        if mild_left:
+            out["mild_leftovers"] = mild_left
         if failed:
             # 没有成立：另行诊断花掉的用量记在本案上，诊断过程留在案卷里
             for n, (inc, diag, trace) in enumerate(spent, 1):
@@ -1355,7 +1372,9 @@ class ClosedLoop:
         所以那些小区之后被自己的工单修好，不会被误当成回滚的作用。
 
         - 有小区随着回滚好转：坐实是副作用，不再重新下发。
-        - 都没有好转：不是本次动作造成的，重新下发。
+        - 都没有好转：不是本次动作造成的，重新下发。第 9 步起，看不到好转、排除得了“好了一半以上”、只是还排除不了
+          “好了三成以上”的（onset.rollback_class 的 flat）也算在这里：轻微的异常达不到原来的要求，试验没有结论，
+          一个验证通过的修复就一直撤着。
         - 有小区好转了，但同一时刻还有别的案也动过它（例如正好在修它自己的故障），分不清是谁的作用：也重新下发，
           是谁的作用再看一次就知道，再变差，验证环节会把它回滚，并且不再试。
         - 数据分辨不出来：留给人工。
@@ -1379,7 +1398,7 @@ class ClosedLoop:
                 kpis = self._service_only(case.suspects[cell])
                 benign = regained(shift_at(env.pm, cell, kpis, case.acted_at, started))
                 test = shift_at(env.pm, cell, kpis, started, now, expected=benign)
-                effect = rollback_class(test)
+                effect = rollback_class(test, flat=self.flow.on9("flat_is_unrelated"))
                 text = rollback_text(test, effect)
                 other = self._moved_together(case, cell, started) if effect == "recovered" else None
                 if other:
@@ -1394,7 +1413,12 @@ class ClosedLoop:
             elif seen == {"unchanged"}:
                 self._end_trial(case, "exonerated", f"回滚对周边没有作用，那些异常不是本次动作造成的（{detail}）。把原来的修复重新下发", summary)
                 self._reapply(case, summary)
-            elif seen <= {"unchanged", "confounded"}:
+            elif seen <= {"unchanged", "flat"}:
+                # 第 9 步：看不到好转，也排除得了“好了一半以上”，只是还排除不了“好了三成以上”。主要原因不在本次动作上
+                t["flat"] = sorted(c for c, e in t["effects"].items() if e["effect"] == "flat")
+                self._end_trial(case, "exonerated", f"回滚之后看不到周边有好转，那些异常主要不是本次动作造成的（{detail}）。把原来的修复重新下发", summary)
+                self._reapply(case, summary)
+            elif seen <= {"unchanged", "confounded", "flat"}:
                 self._end_trial(case, "confounded", f"没有小区只随着回滚好转（{detail}）。把原来的修复重新下发再看一次：再变差就说明是本次动作造成的", summary)
                 self._reapply(case, summary)
             else:
@@ -1421,10 +1445,21 @@ class ClosedLoop:
 
     def _touched(self, case: Case, cell: str, when: pd.Timestamp) -> str | None:
         """第 8 步：when 那一刻（前后半小时），这个小区自己的参数是不是也被改过，而且不是本案改的：别的案的下发或者回滚，
-        日志里别的账号的变更。是就返回一句说明。"""
+        日志里别的账号的变更。是就返回一句说明。
+
+        第 9 步：本案的下发正是把它改回去的那一次改动不算（merit.corrects）。误改发生不到半小时就被修掉时，它正好落在这个
+        时间窗里，以前被当成“别人同时也在改”，这个小区的曲线就不看了，恰恰丢掉了改对了的证据。它的影响比下发早一两个
+        统计周期开始，台阶检验分得开；它和本案的下发是一改一还，好转不可能是它带来的。"""
         mine = {e["change_id"] for e in case.executed}
+        fixes: list[dict] = []
+        if self.flow.on9("own_correction"):
+            by_id = {c.get("change_id"): c for c in self.env.changes()}
+            fixes = [by_id[i] for i in mine if i and i in by_id]
         for c in reversed(self.env.changes()):
             if c["cell_id"] == cell and c.get("change_id") not in mine and abs(pd.Timestamp(c["time_utc"]) - when) <= pd.Timedelta(minutes=30):
+                if any(merit.corrects(w, c) for w in fixes):
+                    case.spared.add(c.get("change_id") or c["time_utc"])
+                    continue
                 back = (c.get("reason") or "").startswith("rollback ")
                 return f"{cell} 自己的 {c['param']} 也被{'回滚' if back else '修改'}（{c.get('old')} 改为 {c.get('new')}）"
         return None

@@ -301,11 +301,13 @@ def onset_class(test: ShiftTest | None) -> str:
     return "unclear"
 
 
-def rollback_class(test: ShiftTest | None) -> str:
+def rollback_class(test: ShiftTest | None, flat: bool = False) -> str:
     """at 是回滚的时刻：回滚对这个小区的异常有没有作用。
 
     recovered  回滚那一刻明显好转：异常就是那次动作造成的（至少有一部分是）
     unchanged  回滚之后和回滚之前一样差：不是那次动作造成的
+    flat       看不到好转（和零分不开），排除得了“好了一半以上”，只是还排除不了“好了三成以上”
+               （第 9 步，flat=True 时才会给出，否则算 unclear）
     unclear    数据分辨不出来
     """
     if test is None:
@@ -315,8 +317,14 @@ def rollback_class(test: ShiftTest | None) -> str:
         return "recovered"
     # 没有明显的好转还不够，要数据足够多、足以排除“好了三成以上”，才能说没有作用
     share, se = test.eased()
-    if share + 2 * se <= MIN_SHARE and (test.gain < MIN_GAIN or share <= 0):
+    still = test.gain < MIN_GAIN or share <= 0
+    if share + 2 * se <= MIN_SHARE and still:
         return "unchanged"
+    # 轻微的异常达不到上面的要求：resolvable 只保证两倍误差不超过三成，实际减轻的比例只要略大于零，就既不算好转也不算
+    # 没有作用。但假如异常主要是那次动作造成的，回滚之后至少该好一半；减轻的比例和零分不开，同时数据足以排除
+    # “好了一半以上”（RELIEF_SHARE），这已经说明主要原因不在那次动作上
+    if flat and still and share <= 2 * se and share + 2 * se <= RELIEF_SHARE:
+        return "flat"
     return "unclear"
 
 
@@ -433,8 +441,12 @@ def rollback_text(test: ShiftTest | None, effect: str) -> str:
         x = test.levels[k]
         return (f"{_title(k)}在回滚之前比基线差 {_amount(k, x.before)}，回滚后 {(LAG + 1) * STEP_MIN} 分钟以内"
                 f"好转 {_amount(k, -x.jump)}")
-    if effect == "unchanged":
+    if effect in ("unchanged", "flat"):
         k = test.lead()
         x = test.levels[k]
-        return f"{_title(k)}在回滚之前比基线差 {_amount(k, x.before)}，回滚之后仍然差 {_amount(k, x.after)}"
+        text = f"{_title(k)}在回滚之前比基线差 {_amount(k, x.before)}，回滚之后仍然差 {_amount(k, x.after)}"
+        if effect == "flat":
+            share, se = test.eased()
+            text += f"，看不到好转（合起来减轻 {max(share, 0.0):.0%}，在误差 ±{2 * se:.0%} 以内）"
+        return text
     return "回滚前后看不出明确的变化"

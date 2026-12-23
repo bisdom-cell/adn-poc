@@ -39,8 +39,19 @@
 - finer_evidence         两条更细的证据：话务接近零、可用率却正常的小区是它自己睡死了，别的小区调参数造成不了；工单系统里
                          同一时刻处理完的现场工单，也会让小区好转，不能都算成回滚的作用。
 
-缺省全部打开。FlowPolicy.step7() 关掉第 8 步的开关，FlowPolicy.step6() 再关掉第 7 步的三个，FlowPolicy.step5() 再关掉
-第 6 步的，FlowPolicy.step4() 全部关掉，行为分别与第 7、6、5、4 步逐条一致，用来在同一份数据上做前后对比。
+第 9 步改的是第 8 步的评测在自己身上查出来的三处问题，都在第 8 步的规则里面：
+
+- own_correction         “同一时刻这个小区自己的参数也被别人改过，分不清是谁的作用”（finer_evidence）不再把本次下发要纠正的
+                         那次改动算进去：误改发生不到半小时就被修掉时，那条日志正是改对了的旁证，不是干扰。
+- strict_leftovers       拿掉 keep_by_cause 里的一条子规则：归因不成立、但剩下说不清来历的异常都很轻微时先保留、跟着看。
+                         评测里它用了 5 次，5 次都是真的副作用，每次多留 6 小时。
+- flat_is_unrelated      回滚试验下结论时，回滚之后看不到周边有好转（减轻的比例和零分不开，并且数据足以排除“好了一半以上”）
+                         也按“与本次下发无关”处理，把修复重新下发。以前要数据多到能排除“好转三成以上”才算无关，轻微的异常
+                         达不到这个要求，试验没有结论，一个验证通过的修复就一直撤着。
+
+缺省全部打开。FlowPolicy.step8() 关掉第 9 步的开关，FlowPolicy.step7() 再关掉第 8 步的，FlowPolicy.step6() 再关掉第 7 步的
+三个，FlowPolicy.step5() 再关掉第 6 步的，FlowPolicy.step4() 全部关掉，行为分别与第 8、7、6、5、4 步逐条一致，用来在同一份
+数据上做前后对比。
 安全门本身的两条新规则在 safety.SafetyPolicy 里，对应的关法是 SafetyPolicy.step4()。
 
 这个模块里的函数都是确定性的，不调用模型，也不读取故障真值。
@@ -62,8 +73,9 @@ REVISABLE_CHECKS = frozenset({
     "新 PCI 不冲突", "步长", "目标小区存在", "同制式", "邻区合理", "处理团队有效"})
 
 
+_STEP9_OFF = dict(own_correction=False, strict_leftovers=False, flat_is_unrelated=False)
 _STEP8_OFF = dict(keep_proven_fix=False, check_preexisting=False, watch_reapplied=False, forgive_exonerated=False,
-                  keep_by_cause=False, finer_evidence=False)
+                  keep_by_cause=False, finer_evidence=False, **_STEP9_OFF)
 _STEP7_OFF = dict(onset_check=False, probation_by_cell=False, trial_rollback=False, **_STEP8_OFF)
 
 
@@ -90,6 +102,10 @@ class FlowPolicy:
     forgive_exonerated: bool = True    # 试验证明与下发无关的回滚，不计入回滚熔断
     keep_by_cause: bool = True         # 负载均衡和“部分改善”：周边的异常同样先归因，再决定保留还是回滚
     finer_evidence: bool = True        # 睡死的小区算“自己出了问题”；同一时刻处理完的现场工单也算“别的处置”
+    # ---- 第 9 步（改的是第 8 步的规则，第 8 步对应的开关关掉时不起作用）
+    own_correction: bool = True        # 本次下发要纠正的那次改动，不算“同一时刻别人也改过这个小区”
+    strict_leftovers: bool = True      # 归因不成立时，不再因为剩下的异常轻微就先保留
+    flat_is_unrelated: bool = True     # 回滚试验：回滚之后看不到好转，也按与下发无关处理，重新下发
 
     @classmethod
     def step4(cls) -> "FlowPolicy":
@@ -110,10 +126,20 @@ class FlowPolicy:
         """第 7 步的流程：只关掉第 8 步的开关。"""
         return cls(**_STEP8_OFF)
 
+    @classmethod
+    def step8(cls) -> "FlowPolicy":
+        """第 8 步的流程：只关掉第 9 步的开关。"""
+        return cls(**_STEP9_OFF)
+
     def on8(self, name: str) -> bool:
         """第 8 步的某个开关是不是起作用：它自己打开，并且第 6、7 步的开关都开着。"""
         return bool(getattr(self, name) and self.verify_attribution and self.onset_check and self.probation_by_cell
                     and self.trial_rollback)
+
+    def on9(self, name: str) -> bool:
+        """第 9 步的某个开关是不是起作用：它自己打开，并且它修改的那条规则也开着（回滚试验是第 7 步的，另外两条是第 8 步的）。"""
+        base = {"own_correction": "finer_evidence", "strict_leftovers": "keep_by_cause", "flat_is_unrelated": "trial_rollback"}[name]
+        return bool(getattr(self, name) and self.on8(base))
 
     def any(self) -> bool:
         return any((self.program_routing, self.multi_cause, self.reopen_history, self.verify_snapshot,
